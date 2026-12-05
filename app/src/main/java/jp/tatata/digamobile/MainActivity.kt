@@ -21,7 +21,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.text.InputType
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.*
@@ -136,10 +138,22 @@ class MainActivity : Activity() {
     private val tabViews = LinkedHashMap<String, TextView>()
     private var tab = "rec"
     private var servers = JSONArray()
-    private var selectedServer = JSONObject()
-    private var currentFolder = "0"
-    private val folderStack = ArrayList<String>()
-    private var entries = JSONArray()
+    /** レコーダーの中を見て回るためのタブ1枚ぶん。フォルダを長押しすると増える。 */
+    private class BrowseTab(val server: JSONObject) {
+        var folder = "0"
+        var folderTitle = ""
+        val parents = ArrayList<Pair<String, String>>()   // 上の階層の (ID, 名前)
+        var entries = JSONArray()
+        var loading = false
+        fun title(): String = if (folder == "0" || folderTitle.isBlank()) server.optString("name") else folderTitle
+    }
+    private val browseTabs = ArrayList<BrowseTab>()
+    private var browseIndex = -1            // -1 はレコーダーを選ぶ画面
+    private var tabStrip: View? = null
+    private var sortMode = 0
+    private var lastBackPress = 0L
+    private val tabOrder = listOf("rec", "queue", "saved", "settings")
+    private val sortTitles = listOf("レコーダーの順", "日付が新しい順", "日付が古い順", "タイトル順", "サイズが大きい順", "時間が長い順")
     private val selected = LinkedHashMap<String, JSONObject>()
     private var savedRows = JSONArray()
     private var sentRows = JSONArray()
@@ -187,6 +201,7 @@ class MainActivity : Activity() {
         saveMode = prefs.getInt("save_mode", 0).coerceIn(0, 2)
         deleteAfterSend = prefs.getBoolean("delete_after_send", false)
         writeSidecar = prefs.getBoolean("write_sidecar", true)
+        sortMode = prefs.getInt("sort_mode", 0).coerceIn(0, sortTitles.size - 1)
         TransferState.current = this
         buildUi()
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -401,62 +416,144 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- レコーダー
 
+    private fun currentBrowse(): BrowseTab? = browseTabs.getOrNull(browseIndex)
+
     private fun renderRecorder() {
-        if (selectedServer.length() == 0) {
-            heading("レコーダーを選ぶ")
-            note("スマホをレコーダーと同じWi-Fiにつないでから検索します。")
-            addBlock(primaryButton("レコーダーを検索") { discover() })
-            for (i in 0 until servers.length()) {
-                val s = servers.getJSONObject(i)
-                addBlock(card().apply {
-                    addView(label(s.optString("name"), 15f, cText, true))
-                    addView(label("${s.optString("manufacturer")} ${s.optString("model")} / ${s.optString("profile")}", 12f, cSub))
-                    background = RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(cCard, 10, cLine), null)
-                    setOnClickListener { selectedServer = s; currentFolder = "0"; folderStack.clear(); selected.clear(); browse() }
-                })
-            }
-            if (!hasCredentials()) note("鍵（credentials.env）がまだ読み込まれていません。「設定」から読み込んでください。")
-            return
+        tabStrip = null
+        if (browseTabs.isNotEmpty()) renderBrowseStrip()
+        val t = currentBrowse()
+        if (t == null) { renderRecorderPicker(); return }
+        heading(t.title())
+        if (t.parents.isNotEmpty()) note(t.server.optString("name") + " › " + t.parents.drop(1).joinToString(" › ") { it.second }.let { if (it.isBlank()) t.folderTitle else "$it › ${t.folderTitle}" })
+        val up = secondaryButton("↑ 上のフォルダ") { goUp() }
+        setEnabledLook(up, t.folder != "0")
+        val hasRecordings = (0 until t.entries.length()).any { t.entries.getJSONObject(it).optString("kind") != "container" }
+        if (hasRecordings) addBlock(buttonRow(up, secondaryButton("並び替え ▾") { chooseSort() }), 8)
+        else addBlock(up, 8)
+        if (t.loading) { note("読み込んでいます…"); updateSelectAction(); return }
+        if (t.entries.length() == 0) note("このフォルダには何もありません。")
+        val folders = ArrayList<JSONObject>(); val recordings = ArrayList<JSONObject>()
+        for (i in 0 until t.entries.length()) {
+            val item = t.entries.getJSONObject(i)
+            if (item.optString("kind") == "container") folders.add(item) else recordings.add(item)
         }
-        heading(selectedServer.optString("name"))
-        addBlock(buttonRow(
-            secondaryButton("↑ 上のフォルダ") { goUp() },
-            secondaryButton("別のレコーダー") { selectedServer = JSONObject(); entries = JSONArray(); selected.clear(); showTab("rec") }
-        ), 8)
-        if (entries.length() == 0) note("このフォルダには何もありません。")
-        for (i in 0 until entries.length()) {
-            val item = entries.getJSONObject(i)
-            if (item.optString("kind") == "container") {
-                addBlock(card().apply {
-                    addView(label("📁 ${item.optString("title")}", 15f, cText, true))
-                    addView(label("${item.optInt("child_count")} 件", 12f, cSub))
-                    background = RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(cCard, 10, cLine), null)
-                    setOnClickListener { folderStack.add(currentFolder); currentFolder = item.optString("id"); browse() }
-                }, 8)
-            } else {
-                val key = selectedServer.optString("location") + "|" + item.optString("id")
-                val box = CheckBox(this).apply { isChecked = selected.containsKey(key); buttonTintList = ColorStateList.valueOf(cPrimary) }
-                box.setOnCheckedChangeListener { _, checked ->
-                    if (checked) selected[key] = JSONObject(item.toString()).put("location", selectedServer.optString("location")).put("server", selectedServer.optString("name"))
-                    else selected.remove(key)
-                    updateSelectAction()
-                }
-                val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                texts.addView(label(item.optString("title"), 15f, cText, true))
-                texts.addView(label(listOf(item.optString("date"), item.optString("duration"), item.optString("channel")).filter { it.isNotBlank() && it != "null" }.joinToString("  "), 12f, cSub))
-                texts.addView(label("${formatSize(item.optLong("size"))} / ${item.optString("quality", if (item.optBoolean("original")) "オリジナル" else "変換済み")}", 12f, cSub))
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    background = RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(cCard, 10, cLine), null)
-                    setPadding(dp(6), dp(10), dp(14), dp(10))
-                    setOnClickListener { box.isChecked = !box.isChecked }
-                }
-                row.addView(box)
-                row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
-                addBlock(row, 8)
+        if (folders.isNotEmpty()) note("フォルダを長押しすると、新しいタブで開きます。")
+        for (item in folders) {
+            addBlock(card().apply {
+                addView(label("📁 ${item.optString("title")}", 15f, cText, true))
+                // 件数を教えてくれないレコーダーでは、0件と誤解されないよう何も出さない
+                if (!item.isNull("child_count")) addView(label("${item.optInt("child_count")} 件", 12f, cSub))
+                background = RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(cCard, 10, cLine), null)
+                setOnClickListener { openFolder(t, item) }
+                setOnLongClickListener { openFolderInNewTab(t, item); true }
+            }, 8)
+        }
+        if (recordings.isNotEmpty()) note("${recordings.size} 件 ／ ${sortTitles[sortMode]}")
+        for (item in sortedRecordings(recordings)) {
+            val key = t.server.optString("location") + "|" + item.optString("id")
+            val box = CheckBox(this).apply { isChecked = selected.containsKey(key); buttonTintList = ColorStateList.valueOf(cPrimary) }
+            box.setOnCheckedChangeListener { _, checked ->
+                if (checked) selected[key] = JSONObject(item.toString()).put("location", t.server.optString("location")).put("server", t.server.optString("name"))
+                else selected.remove(key)
+                updateSelectAction()
             }
+            val quality = if (!item.isNull("quality")) item.optString("quality") else if (item.optBoolean("original")) "オリジナル" else "変換"
+            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            texts.addView(label(item.optString("title"), 15f, cText, true))
+            texts.addView(label(listOf(shortDate(item.optString("date")), item.optString("duration"), item.optString("channel")).filter { it.isNotBlank() && it != "null" }.joinToString("  "), 12f, cSub))
+            texts.addView(label("${formatSize(item.optLong("size"))} / $quality", 12f, cSub))
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(cCard, 10, cLine), null)
+                setPadding(dp(6), dp(10), dp(14), dp(10))
+                setOnClickListener { box.isChecked = !box.isChecked }
+            }
+            row.addView(box)
+            row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+            addBlock(row, 8)
         }
         updateSelectAction()
+    }
+
+    /** 開いているフォルダのタブ一覧(横に流せる)。 */
+    private fun renderBrowseStrip() {
+        val strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        browseTabs.forEachIndexed { i, t ->
+            val on = i == browseIndex
+            val chipRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = RippleDrawable(ColorStateList.valueOf(0x22000000), if (on) rounded(cPrimary, 16) else rounded(cCard, 16, cLine), null)
+                setPadding(dp(12), dp(6), dp(if (on) 6 else 12), dp(6))
+                setOnClickListener { browseIndex = i; showTab("rec") }
+            }
+            chipRow.addView(label(t.title().take(14), 13f, if (on) 0xFFFFFFFF.toInt() else cText, on))
+            if (on) chipRow.addView(TextView(this).apply {
+                text = "×"; textSize = 16f; setTextColor(0xFFFFFFFF.toInt()); setPadding(dp(10), 0, dp(8), 0)
+                setOnClickListener { closeBrowseTab(i) }
+            })
+            strip.addView(chipRow, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+        }
+        strip.addView(TextView(this).apply {
+            text = "＋"; textSize = 16f; gravity = Gravity.CENTER
+            val on = browseIndex < 0
+            setTextColor(if (on) 0xFFFFFFFF.toInt() else cPrimary)
+            background = RippleDrawable(ColorStateList.valueOf(0x22000000), if (on) rounded(cPrimary, 16) else rounded(cCard, 16, cPrimary), null)
+            setPadding(dp(14), dp(5), dp(14), dp(5))
+            setOnClickListener { browseIndex = -1; showTab("rec") }
+        })
+        val scroller = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(strip) }
+        tabStrip = scroller
+        addBlock(scroller, 10)
+    }
+
+    private fun renderRecorderPicker() {
+        heading("レコーダーを選ぶ")
+        note("スマホをレコーダーと同じWi-Fiにつないでから検索します。")
+        addBlock(primaryButton("レコーダーを検索") { discover() })
+        for (i in 0 until servers.length()) {
+            val s = servers.getJSONObject(i)
+            addBlock(card().apply {
+                addView(label(s.optString("name"), 15f, cText, true))
+                addView(label("${s.optString("manufacturer")} ${s.optString("model")} / ${s.optString("profile")}", 12f, cSub))
+                background = RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(cCard, 10, cLine), null)
+                setOnClickListener {
+                    val t = BrowseTab(s)
+                    browseTabs.add(t); browseIndex = browseTabs.lastIndex
+                    browse(t)
+                }
+            })
+        }
+        if (!hasCredentials()) note("鍵（credentials.env）がまだ読み込まれていません。「設定」から読み込んでください。")
+        updateSelectAction()
+    }
+
+    private fun shortDate(text: String): String = if (text.length >= 16 && text[10] == 'T') text.substring(0, 16).replace('T', ' ') else text
+
+    private fun durationSeconds(text: String): Long {
+        var total = 0L
+        for (part in text.split(':')) total = total * 60 + (part.trim().substringBefore('.').toLongOrNull() ?: 0L)
+        return total
+    }
+
+    private fun sortedRecordings(items: List<JSONObject>): List<JSONObject> = when (sortMode) {
+        1 -> items.sortedByDescending { it.optString("date") }
+        2 -> items.sortedBy { it.optString("date") }
+        3 -> items.sortedBy { it.optString("title") }
+        4 -> items.sortedByDescending { it.optLong("size") }
+        5 -> items.sortedByDescending { durationSeconds(it.optString("duration")) }
+        else -> items
+    }
+
+    private fun chooseSort() {
+        AlertDialog.Builder(this)
+            .setTitle("録画の並び順")
+            .setSingleChoiceItems(sortTitles.toTypedArray(), sortMode) { dialog, which ->
+                sortMode = which; prefs().edit().putInt("sort_mode", which).apply()
+                dialog.dismiss()
+                if (tab == "rec") showTab("rec")
+            }
+            .setNegativeButton("閉じる", null)
+            .show()
     }
 
     private fun updateSelectAction() {
@@ -475,21 +572,97 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun browse() {
-        if (selectedServer.length() == 0) { setStatus("先にレコーダーを検索してください"); return }
+    private fun browse(t: BrowseTab) {
+        t.loading = true
         setStatus("フォルダを読み込んでいます…")
-        runPython("browse", dataDir.absolutePath, selectedServer.optString("location"), currentFolder) { raw ->
+        if (tab == "rec") showTab("rec")
+        runPython("browse", dataDir.absolutePath, t.server.optString("location"), t.folder) { raw ->
+            t.loading = false
             val r = JSONObject(raw)
-            if (!r.optBoolean("ok")) { showError(r); return@runPython }
-            entries = r.optJSONArray("entries") ?: JSONArray()
-            setStatus("${selectedServer.optString("name")}: ${entries.length()} 件")
-            if (tab == "rec") showTab("rec")
+            if (!r.optBoolean("ok")) {
+                t.entries = JSONArray()
+                if (tab == "rec") showTab("rec")
+                showError(r); return@runPython
+            }
+            t.entries = r.optJSONArray("entries") ?: JSONArray()
+            if (currentBrowse() === t) setStatus("${t.title()}: ${t.entries.length()} 件")
+            if (tab == "rec" && currentBrowse() === t) showTab("rec")
         }
     }
 
-    private fun goUp() {
-        if (folderStack.isNotEmpty()) { currentFolder = folderStack.removeAt(folderStack.lastIndex); browse() }
-        else if (currentFolder != "0") { currentFolder = "0"; browse() }
+    private fun openFolder(t: BrowseTab, item: JSONObject) {
+        t.parents.add(t.folder to t.folderTitle)
+        t.folder = item.optString("id"); t.folderTitle = item.optString("title")
+        t.entries = JSONArray()
+        browse(t)
+    }
+
+    private fun openFolderInNewTab(from: BrowseTab, item: JSONObject) {
+        val t = BrowseTab(from.server)
+        t.parents.addAll(from.parents); t.parents.add(from.folder to from.folderTitle)
+        t.folder = item.optString("id"); t.folderTitle = item.optString("title")
+        browseTabs.add(browseIndex + 1, t); browseIndex += 1
+        Toast.makeText(this, "新しいタブで開きました", Toast.LENGTH_SHORT).show()
+        browse(t)
+    }
+
+    private fun closeBrowseTab(index: Int) {
+        if (index !in browseTabs.indices) return
+        browseTabs.removeAt(index)
+        browseIndex = if (browseTabs.isEmpty()) -1 else index.coerceAtMost(browseTabs.lastIndex)
+        showTab("rec")
+    }
+
+    /** 1つ上の階層へ。戻れたら true。 */
+    private fun goUp(): Boolean {
+        val t = currentBrowse() ?: return false
+        if (t.parents.isEmpty()) return false
+        val (id, title) = t.parents.removeAt(t.parents.lastIndex)
+        t.folder = id; t.folderTitle = title; t.entries = JSONArray()
+        browse(t)
+        return true
+    }
+
+    // ---------------------------------------------------------------- 戻るボタンと横フリック
+
+    @Deprecated("Deprecated in Android API; kept so the back button works on all supported versions")
+    override fun onBackPressed() {
+        // フォルダの中にいるときは1つ上へ。いきなりアプリを閉じない
+        if (tab == "rec") {
+            if (currentBrowse() != null && goUp()) return
+            if (currentBrowse() == null && browseTabs.isNotEmpty()) { browseIndex = browseTabs.lastIndex; showTab("rec"); return }
+        } else { showTab("rec"); return }
+        if (TransferState.active.get()) {
+            Toast.makeText(this, "取得・送信は続いています", Toast.LENGTH_SHORT).show()
+            moveTaskToBack(true); return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastBackPress < 2500) { finish(); return }
+        lastBackPress = now
+        Toast.makeText(this, "もう一度押すと終了します", Toast.LENGTH_SHORT).show()
+    }
+
+    private val swipeDetector by lazy {
+        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+                if (e1 == null || currentFocus is EditText) return false
+                val dx = e2.x - e1.x; val dy = e2.y - e1.y
+                if (Math.abs(dx) < dp(90) || Math.abs(dx) < Math.abs(dy) * 2.5f || Math.abs(velocityX) < dp(350)) return false
+                // フォルダのタブ一覧を横に流している最中は、画面の切り替えにしない
+                tabStrip?.let { strip ->
+                    val at = IntArray(2); strip.getLocationOnScreen(at)
+                    if (strip.isShown && e1.rawY >= at[1] && e1.rawY <= at[1] + strip.height) return false
+                }
+                val next = tabOrder.indexOf(tab) + (if (dx < 0) 1 else -1)
+                if (next in tabOrder.indices) showTab(tabOrder[next])
+                return false
+            }
+        })
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        swipeDetector.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
     }
 
     private fun addSelectedToQueue() {
@@ -526,7 +699,7 @@ class MainActivity : Activity() {
                 top.addView(label("${i + 1}. ${item.optString("title")}", 15f, cText, true), LinearLayout.LayoutParams(0, -2, 1f))
                 top.addView(chip(chipText, chipColor), LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
                 addView(top)
-                addView(label("${item.optString("server")} / ${item.optString("date")}  ${formatSize(item.optLong("size"))}", 12f, cSub))
+                addView(label("${item.optString("server")} / ${shortDate(item.optString("date"))}  ${formatSize(item.optLong("size"))}", 12f, cSub))
                 val message = item.optString("message")
                 if (message.isNotBlank()) addView(label(message, 12f, if (state == "done") cGood else if (state == "fail") cBad else cWarn).apply { setPadding(0, dp(4), 0, 0); setTextIsSelectable(true) })
                 if (!busy) addView(TextView(this@MainActivity).apply {
@@ -685,7 +858,7 @@ class MainActivity : Activity() {
                 top.addView(label(item.optString("title"), 15f, cText, true), LinearLayout.LayoutParams(0, -2, 1f))
                 if (item.optBoolean("pc_sent")) top.addView(chip("PC送信済み", cGood), LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
                 addView(top)
-                addView(label("${item.optString("date")}  ${formatSize(item.optLong("size"))}", 12f, cSub))
+                addView(label("${shortDate(item.optString("date"))}  ${formatSize(item.optLong("size"))}", 12f, cSub))
                 addView(label(item.optString("name"), 11f, cSub))
                 val send = secondaryButton("自宅PCへ送る") { sendToPc(listOf(item)) }
                 setEnabledLook(send, !busy)
@@ -703,7 +876,7 @@ class MainActivity : Activity() {
             val item = sentRows.getJSONObject(i)
             addBlock(card().apply {
                 addView(label(item.optString("title"), 15f, cText, true))
-                addView(label("${item.optString("date")}  ${formatSize(item.optLong("size"))}", 12f, cSub))
+                addView(label("${shortDate(item.optString("date"))}  ${formatSize(item.optLong("size"))}", 12f, cSub))
                 addView(label("PC送信: ${item.optString("pc_time")}", 12f, cGood))
             }, 8)
         }
