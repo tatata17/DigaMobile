@@ -5,7 +5,7 @@ plugins {
 }
 
 // リリース時はGitHub Actionsが版番号と署名鍵を環境変数で渡す。手元のビルドでは既定値とデバッグ鍵を使う。
-def digaVersion = System.getenv('DIGA_VERSION_NAME') ?: '0.4.2'
+def digaVersion = System.getenv('DIGA_VERSION_NAME') ?: '0.4.3'
 def digaVersionParts = digaVersion.tokenize('.').collect { it as int }
 def digaKeystore = System.getenv('DIGA_KEYSTORE_FILE')
 
@@ -71,4 +71,9 @@ chaquopy {
             install 'pydantic-settings>=2.16.2'
         }
     }
+}
+
+dependencies {
+    // 画面を指の動きに合わせて左右に切り替えるため
+    implementation 'androidx.viewpager:viewpager:1.0.0'
 }

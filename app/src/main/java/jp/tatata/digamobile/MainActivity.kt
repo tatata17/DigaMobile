@@ -21,12 +21,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.text.InputType
-import android.view.GestureDetector
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.view.WindowManager
 import android.widget.*
+import androidx.viewpager.widget.PagerAdapter
+import androidx.viewpager.widget.ViewPager
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import org.json.JSONArray
@@ -130,7 +132,11 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var cancelButton: Button
-    private lateinit var content: LinearLayout
+    private lateinit var content: LinearLayout          // いま描いている画面の中身(描くときだけ切り替わる)
+    private lateinit var pager: ViewPager
+    private val pages = LinkedHashMap<String, LinearLayout>()
+    private var renderingKey = "rec"
+    private var savedLoaded = false
     private lateinit var actionBar: LinearLayout
     private lateinit var dataDir: File
     private lateinit var recordingsDir: File
@@ -210,8 +216,10 @@ class MainActivity : Activity() {
         if (TransferState.active.get()) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             showProgress(); showTab("queue")
+            tabOrder.filter { it != tab }.forEach { renderPage(it) }
         } else {
             showTab("rec")
+            tabOrder.filter { it != tab }.forEach { renderPage(it) }
             runPython("self_test", dataDir.absolutePath) { raw ->
                 val r = JSONObject(raw)
                 if (!r.optBoolean("ok")) showError(r)
@@ -307,8 +315,38 @@ class MainActivity : Activity() {
         root.addView(statusCard)
         root.addView(View(this).apply { setBackgroundColor(cLine) }, LinearLayout.LayoutParams(-1, dp(1)))
 
-        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(2), dp(14), dp(16)) }
-        root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        // 4つの画面を横に並べ、指の動きに合わせて左右にずらして切り替える
+        val pageViews = ArrayList<View>()
+        for (key in tabOrder) {
+            val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(2), dp(14), dp(16)) }
+            pages[key] = box
+            pageViews.add(ScrollView(this).apply { addView(box) })
+        }
+        content = pages.getValue("rec")
+        pager = ViewPager(this).apply {
+            offscreenPageLimit = tabOrder.size      // 隣の画面も作ったままにして、ずらしている途中でも中身が見えるようにする
+            adapter = object : PagerAdapter() {
+                override fun getCount(): Int = pageViews.size
+                override fun isViewFromObject(view: View, obj: Any): Boolean = view === obj
+                override fun instantiateItem(container: ViewGroup, position: Int): Any {
+                    val v = pageViews[position]
+                    (v.parent as? ViewGroup)?.removeView(v)
+                    container.addView(v)
+                    return v
+                }
+                override fun destroyItem(container: ViewGroup, position: Int, obj: Any) { container.removeView(obj as View) }
+            }
+            addOnPageChangeListener(object : ViewPager.SimpleOnPageChangeListener() {
+                override fun onPageSelected(position: Int) {
+                    val key = tabOrder[position]
+                    if (key != tab) {   // 指でずらして切り替えたとき
+                        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(windowToken, 0)
+                        tab = key; updateTabs(); renderPage(key)
+                    }
+                }
+            })
+        }
+        root.addView(pager, LinearLayout.LayoutParams(-1, 0, 1f))
 
         actionBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(cCard); setPadding(dp(14), dp(8), dp(14), dp(8)); visibility = View.GONE }
         root.addView(actionBar)
@@ -338,10 +376,19 @@ class MainActivity : Activity() {
         }
     }
 
+    /** その画面へ移って、中身を描き直す。 */
     private fun showTab(key: String) {
         tab = key
         updateTabs()
-        actionBar.removeAllViews(); actionBar.visibility = View.GONE
+        val index = tabOrder.indexOf(key)
+        if (pager.currentItem != index) pager.setCurrentItem(index, true)
+        renderPage(key)
+    }
+
+    /** 画面を1枚描き直す。表示中でない画面(隣の画面)も描ける。 */
+    private fun renderPage(key: String) {
+        content = pages.getValue(key); renderingKey = key
+        if (key == tab) { actionBar.removeAllViews(); actionBar.visibility = View.GONE }
         content.removeAllViews()
         when (key) {
             "rec" -> renderRecorder()
@@ -349,9 +396,11 @@ class MainActivity : Activity() {
             "saved" -> loadSaved()
             else -> renderSettings()
         }
+        content = pages.getValue(tab); renderingKey = tab
     }
 
     private fun setAction(button: Button?) {
+        if (renderingKey != tab) return     // 下のボタンは、表示中の画面のものだけ出す
         actionBar.removeAllViews()
         if (button == null) { actionBar.visibility = View.GONE; return }
         actionBar.addView(button, LinearLayout.LayoutParams(-1, -2))
@@ -623,7 +672,7 @@ class MainActivity : Activity() {
         return true
     }
 
-    // ---------------------------------------------------------------- 戻るボタンと横フリック
+    // ---------------------------------------------------------------- 戻るボタン
 
     @Deprecated("Deprecated in Android API; kept so the back button works on all supported versions")
     override fun onBackPressed() {
@@ -642,29 +691,6 @@ class MainActivity : Activity() {
         Toast.makeText(this, "もう一度押すと終了します", Toast.LENGTH_SHORT).show()
     }
 
-    private val swipeDetector by lazy {
-        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
-                if (e1 == null || currentFocus is EditText) return false
-                val dx = e2.x - e1.x; val dy = e2.y - e1.y
-                if (Math.abs(dx) < dp(90) || Math.abs(dx) < Math.abs(dy) * 2.5f || Math.abs(velocityX) < dp(350)) return false
-                // フォルダのタブ一覧を横に流している最中は、画面の切り替えにしない
-                tabStrip?.let { strip ->
-                    val at = IntArray(2); strip.getLocationOnScreen(at)
-                    if (strip.isShown && e1.rawY >= at[1] && e1.rawY <= at[1] + strip.height) return false
-                }
-                val next = tabOrder.indexOf(tab) + (if (dx < 0) 1 else -1)
-                if (next in tabOrder.indices) showTab(tabOrder[next])
-                return false
-            }
-        })
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        swipeDetector.onTouchEvent(ev)
-        return super.dispatchTouchEvent(ev)
-    }
-
     private fun addSelectedToQueue() {
         var added = 0
         selected.values.forEach { item ->
@@ -673,6 +699,7 @@ class MainActivity : Activity() {
         }
         selected.clear()
         setStatus("保存リストに ${added} 件追加しました。「保存リスト」で取得を始められます。")
+        renderPage("queue")
         showTab("rec")
     }
 
@@ -821,14 +848,20 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- 保存済み
 
     private fun loadSaved() {
-        heading("保存済み")
-        note("読み込んでいます…")
+        // 前に読み込んだ一覧があればすぐ出し、裏で読み直して変わっていたら描き直す
+        if (savedLoaded) renderSaved() else { heading("保存済み"); note("読み込んでいます…") }
         runPython("scan_saved", dataDir.absolutePath, recordingsDir.absolutePath) { raw ->
             val r = JSONObject(raw)
-            if (!r.optBoolean("ok")) { showError(r); return@runPython }
-            savedRows = r.optJSONArray("rows") ?: JSONArray()
-            sentRows = r.optJSONArray("sent_rows") ?: JSONArray()
-            if (tab == "saved") renderSaved()
+            if (!r.optBoolean("ok")) { if (tab == "saved") showError(r); return@runPython }
+            val rows = r.optJSONArray("rows") ?: JSONArray()
+            val sent = r.optJSONArray("sent_rows") ?: JSONArray()
+            val changed = !savedLoaded || rows.toString() != savedRows.toString() || sent.toString() != sentRows.toString()
+            savedRows = rows; sentRows = sent; savedLoaded = true
+            if (changed) {
+                content = pages.getValue("saved"); renderingKey = "saved"
+                renderSaved()
+                content = pages.getValue(tab); renderingKey = tab
+            }
         }
     }
 
@@ -881,7 +914,7 @@ class MainActivity : Activity() {
             }, 8)
         }
         addBlock(secondaryButton("一覧をCSVで書き出す（送信済みも含む）") { exportCsv() }, 14)
-        if (!busy) setStatus(TransferState.summary ?: "スマホに ${savedRows.length()} 件 / PC送信の記録 ${sentRows.length()} 件")
+        if (!busy && tab == "saved") setStatus(TransferState.summary ?: "スマホに ${savedRows.length()} 件 / PC送信の記録 ${sentRows.length()} 件")
     }
 
     private fun confirmDelete(items: List<JSONObject>) {
