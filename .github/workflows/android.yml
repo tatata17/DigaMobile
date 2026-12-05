@@ -1,8 +1,14 @@
 name: Android APK
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'リリースする版番号 (例: 0.3.0)。空欄ならビルドだけ行う'
+        required: false
+        default: ''
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
     paths:
       - 'app/**'
       - '*.gradle'
@@ -10,11 +16,39 @@ on:
       - 'gradle.properties'
       - '.github/workflows/android.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Decide version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VERSION=""
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION="${GITHUB_REF_NAME#v}"; else VERSION="${INPUT_VERSION#v}"; fi
+          if [ -n "$VERSION" ] && ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::版番号は 0.3.0 のような形式にしてください: $VERSION"; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -di > "$RUNNER_TEMP/diga-signing.p12"
+            echo "DIGA_KEYSTORE_FILE=$RUNNER_TEMP/diga-signing.p12" >> "$GITHUB_ENV"
+            echo "固定の署名鍵を使います"
+          elif [ -n "$VERSION" ]; then
+            echo "::error::リリースには署名鍵が必要です。Secrets に KEYSTORE_BASE64 と KEYSTORE_PASSWORD を登録してください"; exit 1
+          else
+            echo "署名鍵が未登録のため、使い捨てのデバッグ鍵で署名します(上書きインストール不可)"
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -30,9 +64,36 @@ jobs:
           SDKMANAGER=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0'
-      - name: Build debug APK
-        run: gradle --no-daemon :app:assembleDebug
+      - name: Build APK
+        env:
+          DIGA_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          DIGA_VERSION_NAME: ${{ steps.ver.outputs.version }}
+        run: |
+          if [ -z "$DIGA_VERSION_NAME" ]; then unset DIGA_VERSION_NAME; fi
+          gradle --no-daemon :app:assembleDebug
+      - name: Name the APK
+        id: apk
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          NAME="DigaMobile-${VERSION:-dev}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$NAME"
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/35.* | head -1)
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$NAME" | grep -i "SHA-256" || true
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: diga-mobile-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.apk.outputs.name }}
+      - name: Publish release
+        if: steps.ver.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          APK: ${{ steps.apk.outputs.name }}
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            gh release upload "v$VERSION" "$APK" --clobber
+          else
+            gh release create "v$VERSION" "$APK" --title "DigaMobile $VERSION" --generate-notes --target "$GITHUB_SHA"
+          fi

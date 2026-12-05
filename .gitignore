@@ -4,3 +4,7 @@ __pycache__/
 build/
 local.properties
 pc_receiver/diga_pc_receiver.json
+credentials.env
+*.p12
+*.jks
+*.keystore

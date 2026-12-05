@@ -4,6 +4,11 @@ plugins {
     id 'com.chaquo.python'
 }
 
+// リリース時はGitHub Actionsが版番号と署名鍵を環境変数で渡す。手元のビルドでは既定値とデバッグ鍵を使う。
+def digaVersion = System.getenv('DIGA_VERSION_NAME') ?: '0.3.0'
+def digaVersionParts = digaVersion.tokenize('.').collect { it as int }
+def digaKeystore = System.getenv('DIGA_KEYSTORE_FILE')
+
 android {
     namespace 'jp.tatata.digamobile'
     compileSdk 35
@@ -12,9 +17,28 @@ android {
         applicationId 'jp.tatata.digamobile'
         minSdk 26
         targetSdk 35
-        versionCode 2
-        versionName '0.2.0'
+        versionCode digaVersionParts[0] * 10000 + digaVersionParts[1] * 100 + digaVersionParts[2]
+        versionName digaVersion
         ndk { abiFilters 'arm64-v8a' }
+    }
+    signingConfigs {
+        fixed {
+            if (digaKeystore) {
+                storeFile file(digaKeystore)
+                storeType 'pkcs12'
+                storePassword System.getenv('DIGA_KEYSTORE_PASSWORD')
+                keyAlias 'digamobile'
+                keyPassword System.getenv('DIGA_KEYSTORE_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            // 固定の鍵で署名すると、上書きインストール(アップデート)ができる
+            if (digaKeystore) {
+                signingConfig signingConfigs.fixed
+            }
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

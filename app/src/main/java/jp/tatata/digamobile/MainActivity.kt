@@ -2,14 +2,17 @@ package jp.tatata.digamobile
 
 import android.Manifest
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +29,8 @@ import com.chaquo.python.android.AndroidPlatform
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -142,6 +147,10 @@ class MainActivity : Activity() {
     private var deleteAfterSend = false
     private var idleStatus = ""
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var updateInfo: JSONObject? = null
+    private var updateMessage = ""
+    private val updateApi = "https://api.github.com/repos/tatata17/DigaMobile/releases/latest"
+    private val installAction = "jp.tatata.digamobile.INSTALL_STATUS"
     private val CREATE_EXPORT = 501
     private val OPEN_CREDENTIALS = 502
 
@@ -787,11 +796,133 @@ class MainActivity : Activity() {
             addView(result)
         }, 8)
 
+        heading("アプリの更新")
+        addBlock(card().apply {
+            addView(label("現在の版: ${currentVersion()}", 14f, cText, true))
+            if (updateMessage.isNotBlank()) addView(label(updateMessage, 13f, if (updateInfo != null) cGood else cSub).apply { setPadding(0, dp(4), 0, 0); setTextIsSelectable(true) })
+            val info = updateInfo
+            if (info != null) {
+                addView(primaryButton("ダウンロードしてインストール") { downloadUpdate(info) }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+                addView(secondaryButton("ブラウザでリリースページを開く") {
+                    try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.optString("page")))) } catch (t: Throwable) { setStatus("ブラウザを開けません: ${t.message}") }
+                }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            }
+            addView(secondaryButton("アップデートを確認") { checkUpdate() }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        }, 8)
+
         heading("その他")
         addBlock(buttonRow(
             secondaryButton("ログを書き出す") { exportLogs() },
             secondaryButton("一覧をCSVで書き出す") { exportCsv() }
         ), 8)
+    }
+
+    // ---------------------------------------------------------------- アプリの更新(GitHub Releases)
+
+    private fun currentVersion(): String = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (_: Throwable) { "?" }
+
+    private fun versionNumbers(text: String): List<Int> = Regex("\\d+").findAll(text).map { it.value.toIntOrNull() ?: 0 }.take(3).toList()
+
+    private fun isNewer(candidate: String, current: String): Boolean {
+        val a = versionNumbers(candidate); val b = versionNumbers(current)
+        for (i in 0 until 3) {
+            val x = a.getOrElse(i) { 0 }; val y = b.getOrElse(i) { 0 }
+            if (x != y) return x > y
+        }
+        return false
+    }
+
+    private fun checkUpdate() {
+        updateInfo = null; updateMessage = "確認しています…"
+        if (tab == "settings") showTab("settings")
+        TransferState.quick.execute {
+            var info: JSONObject? = null
+            val message = try {
+                val conn = URL(updateApi).openConnection() as HttpURLConnection
+                conn.connectTimeout = 15000; conn.readTimeout = 15000
+                conn.setRequestProperty("Accept", "application/vnd.github+json")
+                conn.setRequestProperty("User-Agent", "DigaMobile")
+                try {
+                    val code = conn.responseCode
+                    if (code == 404) "まだ公開されている版がありません。"
+                    else if (code != 200) "確認できませんでした（GitHubの応答: $code）。"
+                    else {
+                        val release = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                        val tag = release.optString("tag_name")
+                        var apkUrl = ""; var apkSize = 0L
+                        val assets = release.optJSONArray("assets") ?: JSONArray()
+                        for (i in 0 until assets.length()) {
+                            val asset = assets.getJSONObject(i)
+                            if (asset.optString("name").endsWith(".apk")) { apkUrl = asset.optString("browser_download_url"); apkSize = asset.optLong("size") }
+                        }
+                        if (!isNewer(tag, currentVersion())) "最新の版です（公開中の最新: $tag）。"
+                        else if (apkUrl.isBlank()) "新しい版 $tag がありますが、APKが添付されていません。"
+                        else {
+                            info = JSONObject().put("tag", tag).put("url", apkUrl).put("size", apkSize).put("page", release.optString("html_url"))
+                            "新しい版 $tag があります（${formatSize(apkSize)}）。"
+                        }
+                    }
+                } finally { conn.disconnect() }
+            } catch (t: Throwable) { "確認できませんでした。インターネットに接続されているか確認してください（${t.javaClass.simpleName}）。" }
+            val found = info
+            main.post { updateInfo = found; updateMessage = message; if (tab == "settings") showTab("settings") }
+        }
+    }
+
+    private fun downloadUpdate(info: JSONObject) {
+        if (TransferState.active.get()) { setStatus("取得・送信が終わってから更新してください"); return }
+        setStatus("更新をダウンロードしています…")
+        TransferState.quick.execute {
+            try {
+                val target = File(cacheDir, "update.apk")
+                val conn = URL(info.optString("url")).openConnection() as HttpURLConnection
+                conn.connectTimeout = 15000; conn.readTimeout = 30000
+                conn.setRequestProperty("User-Agent", "DigaMobile")
+                try {
+                    if (conn.responseCode != 200) throw RuntimeException("ダウンロードできませんでした（応答: ${conn.responseCode}）")
+                    val total = if (conn.contentLengthLong > 0) conn.contentLengthLong else info.optLong("size")
+                    var done = 0L; var lastShown = 0L
+                    conn.inputStream.use { input -> target.outputStream().use { out ->
+                        val buffer = ByteArray(256 * 1024)
+                        while (true) {
+                            val n = input.read(buffer); if (n < 0) break
+                            out.write(buffer, 0, n); done += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastShown > 500) { lastShown = now; val pct = if (total > 0) " ${(done * 100 / total)}%" else ""; main.post { setStatus("更新をダウンロードしています…$pct") } }
+                        }
+                    } }
+                } finally { conn.disconnect() }
+                main.post { setStatus("インストールの確認画面を開きます…") }
+                val installer = packageManager.packageInstaller
+                val sessionId = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
+                installer.openSession(sessionId).use { session ->
+                    session.openWrite("base.apk", 0, target.length()).use { out ->
+                        target.inputStream().use { it.copyTo(out) }
+                        session.fsync(out)
+                    }
+                    val intent = Intent(this, MainActivity::class.java).setAction(installAction).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                    session.commit(PendingIntent.getActivity(this, 77, intent, flags).intentSender)
+                }
+            } catch (t: Throwable) {
+                main.post { setStatus("更新に失敗しました: ${t.message ?: t.javaClass.simpleName}。「ブラウザでリリースページを開く」からも入れられます。") }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action != installAction) return
+        when (val result = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION")
+                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                try { if (confirm != null) startActivity(confirm) } catch (t: Throwable) { setStatus("インストール画面を開けません: ${t.message}") }
+            }
+            PackageInstaller.STATUS_SUCCESS -> setStatus("更新しました。")
+            PackageInstaller.STATUS_FAILURE_ABORTED -> setStatus("更新を取りやめました。")
+            else -> setStatus("更新に失敗しました（${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: result}）。今の版と署名が違う場合は、一度アンインストールしてから入れ直してください。")
+        }
     }
 
     // ---------------------------------------------------------------- 読み込み・書き出し
