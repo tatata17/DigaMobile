@@ -201,6 +201,18 @@ refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": 'APP_VERSION = "9"\ndef 
 refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": 'print("some other program")\n'}), "not this software")
 refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": new_main, "Rokuga-Bin-PC/rokuga_core.py": "def broken(:\n"}), "core does not parse")
 check("update: development checkout is recognised (no self-update there)", rm.is_dev_checkout(REPO / "pc_receiver" / "diga_pc_receiver.pyw") and not rm.is_dev_checkout(script))
+# ---- 取得係に必要なライブラリのインストール(pip の役は偽物)
+import subprocess as _sp, types as _types
+seen = {}
+def fake_run(command, **kw):
+    seen["command"] = command; seen["kw"] = kw
+    return _types.SimpleNamespace(returncode=seen.get("code", 0), stdout="ok", stderr="line1\nERROR: no network")
+good, text = rm.install_libraries(run=fake_run, version_info=(3, 13, 0))
+check("library install: runs pip for the pinned library with this Python", good and seen["command"][1:4] == ["-m", "pip", "install"] and seen["command"][-1] == rm.LIBRARY_REQUIREMENT == "pydtcpip==1.0.3" and seen["command"][0] == rm.python_for_pip() and seen["kw"].get("timeout"), seen)
+seen["code"] = 1; good, text = rm.install_libraries(run=fake_run, version_info=(3, 13, 0)); check("library install: pip failure is reported with its last lines", not good and "ERROR: no network" in text, text)
+seen.pop("command"); good, text = rm.install_libraries(run=fake_run, version_info=(3, 12, 4)); check("library install: old Python is refused before running pip", not good and "3.13" in text and "3.12" in text and "command" not in seen, text)
+def slow_run(command, **kw): raise _sp.TimeoutExpired(command, 1)
+good, text = rm.install_libraries(run=slow_run, version_info=(3, 13, 0)); check("library install: timeout is reported", not good and "時間" in text, text)
 r = rm.Receiver({"folder": str(DEST), "port": 1, "token": "t", "listen": "all"}).ping(); check("ping reports the software version", r.get("version") == rm.APP_VERSION, r)
 shutil.rmtree(WORK, ignore_errors=True)
 print("ALL PASS" if ok else "SOME FAILED"); sys.exit(0 if ok else 1)

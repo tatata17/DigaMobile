@@ -36,7 +36,7 @@ Python標準ライブラリだけで動きます(追加インストール不要)
 準備:
 
 1. Python 3.13以降を使います（pydtcpipが3.13以降を必要とするため）。
-2. コマンドプロンプトで `pip install pydtcpip` を実行します。
+2. このソフトの画面で「ライブラリを入れる」を押します。必要なライブラリ（pydtcpip）が、このソフトを動かしているPythonにインストールされます。コマンドプロンプトで `pip install pydtcpip` を実行しても同じです。
 3. `rokuga_core.py` を `diga_pc_receiver.pyw` と同じフォルダに置きます（`Rokuga-Bin-PC.zip` には最初から入っています）。
 4. 鍵（`credentials.env`）を用意します。pydtcpipの標準の場所（Windowsでは `%APPDATA%\pydtcpip\credentials.env`）にすでにあれば、そのまま使われるので何もしなくてかまいません。m2ts-encoderのDIGAプラグインを使っているPCなら、この状態です。別の鍵を使いたいときだけ、画面の「鍵を読み込む…」で選びます（同じフォルダの `rokuga_data` に保存され、こちらが優先されます）。
 

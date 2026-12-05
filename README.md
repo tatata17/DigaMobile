@@ -68,8 +68,8 @@ PC受信ソフトは、PCへ送る機能を使うときだけ必要です。外�
 
 準備（自宅PC）:
 
-1. Python 3.13以降を入れ、コマンドプロンプトで `pip install pydtcpip` を実行します。
-2. `Rokuga-Bin-PC.zip` を展開し、中の `diga_pc_receiver.pyw` を起動します（`rokuga_core.py` を同じフォルダに置いたままにします）。
+1. Python 3.13以降を入れます。
+2. `Rokuga-Bin-PC.zip` を展開し、中の `diga_pc_receiver.pyw` を起動します（`rokuga_core.py` を同じフォルダに置いたままにします）。画面の「ライブラリを入れる」を押して、必要なライブラリ（pydtcpip）をインストールします。
 3. 「取得係: 使えます」と出れば準備完了です。鍵（`credentials.env`）がpydtcpipの標準の場所（Windowsでは `%APPDATA%\pydtcpip`）にあればそのまま使われます。無い場合や別の鍵を使う場合は、画面の「鍵を読み込む…」で選びます。
 
 使い方（スマホ）:

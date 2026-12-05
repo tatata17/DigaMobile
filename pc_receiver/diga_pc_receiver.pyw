@@ -32,6 +32,8 @@ APP_VERSION = "dev"   # 公開するときに、GitHub Actions が版番号(例:
 UPDATE_API = "https://api.github.com/repos/tatata17/Rokuga-Bin/releases/latest"
 UPDATE_ASSET = "Rokuga-Bin-PC.zip"
 UPDATE_FILES = ("diga_pc_receiver.pyw", "rokuga_core.py", "README.md", "requirements.txt")
+LIBRARY_REQUIREMENT = "pydtcpip==1.0.3"   # 取得係に必要なライブラリ(依存するものも一緒に入る)
+LIBRARY_MIN_PYTHON = (3, 13)
 DEFAULT_PORT = 8765
 MAX_CHUNK = 64 * 1024 * 1024
 MAX_CONNECTIONS = 8
@@ -318,8 +320,37 @@ AGENT_DATA_DIR = SCRIPT_DIR / "rokuga_data"
 _NAME_BAD = set('<>:"/\\|?*')
 
 
+def python_for_pip() -> str:
+    """pip を動かすのに使うPython。ウィンドウなし版(pythonw.exe)で起動していたら、隣の python.exe を使う."""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
+        return str(exe.with_name("python.exe"))
+    return str(exe)
+
+
+def install_libraries(run=subprocess.run, version_info=None) -> tuple[bool, str]:
+    """取得係に必要なライブラリを、このソフトを動かしているPythonに入れる。戻り値は (成功したか, 説明)."""
+    version = tuple((version_info or sys.version_info)[:2])
+    if version < LIBRARY_MIN_PYTHON:
+        return False, (f"Python {LIBRARY_MIN_PYTHON[0]}.{LIBRARY_MIN_PYTHON[1]} 以降が必要です(今のPythonは {version[0]}.{version[1]})。"
+                       "新しいPythonを入れて、そのPythonでこのソフトを起動してください。")
+    command = [python_for_pip(), "-m", "pip", "install", "--disable-pip-version-check", LIBRARY_REQUIREMENT]
+    try:
+        done = run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return False, "時間がかかりすぎたため中止しました。インターネット接続を確認して、もう一度試してください。"
+    except OSError as ex:
+        return False, f"pip を起動できませんでした({type(ex).__name__})。"
+    if done.returncode != 0:
+        tail = "\n".join((done.stderr or done.stdout or "").strip().splitlines()[-6:])
+        return False, "pip がエラーで終わりました。\n" + tail
+    return True, "インストールできました。"
+
+
 def load_core():
     """取得の処理本体(スマホのアプリと同じもの)を読み込む。戻り値は (モジュール, 使えない理由)."""
+    importlib.invalidate_caches()   # ライブラリを入れた直後でも見つけられるようにする
     for folder, module_name in ((SCRIPT_DIR, "rokuga_core"), (SCRIPT_DIR.parent / "app" / "src" / "main" / "python", "android_api")):
         if not (folder / f"{module_name}.py").is_file():
             continue
@@ -328,7 +359,7 @@ def load_core():
         try:
             return importlib.import_module(module_name), ""
         except ImportError as ex:
-            return None, f"必要なライブラリが入っていません({ex.name or ex})。コマンドプロンプトで pip install pydtcpip を実行してください"
+            return None, f"必要なライブラリが入っていません({ex.name or ex})。「ライブラリを入れる」ボタンを押すか、コマンドプロンプトで pip install pydtcpip を実行してください"
         except Exception as ex:
             return None, f"取得の処理を読み込めませんでした({type(ex).__name__}: {ex})"
     return None, "rokuga_core.py が見つかりません。配布のzipに入っているファイルを、このソフトと同じフォルダに置いてください"
@@ -699,7 +730,7 @@ def run_gui(config: dict) -> None:
 
     root = tk.Tk()
     root.title(APP_TITLE)
-    root.geometry("680x640")
+    root.geometry("700x680")
     frame = ttk.Frame(root, padding=12)
     frame.pack(fill="both", expand=True)
     frame.columnconfigure(1, weight=1)
@@ -861,7 +892,36 @@ def run_gui(config: dict) -> None:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def install_libs() -> None:
+        if not messagebox.askyesno(APP_TITLE, "取得係に必要なライブラリ(pydtcpip)を、このPCのPythonにインストールします。\n"
+                                              "インターネットからダウンロードするので、数分かかることがあります。続けますか?"):
+            return
+        install_button.state(["disabled"])
+        agent_var.set("取得係: ライブラリをインストールしています…(数分かかることがあります)")
+        installing["now"] = True
+
+        def work() -> None:
+            ok, detail = install_libraries()
+            if ok:
+                agent.load()
+            root.after(0, lambda: done(ok, detail))
+
+        def done(ok: bool, detail: str) -> None:
+            installing["now"] = False
+            if ok and agent.core is not None:
+                messagebox.showinfo(APP_TITLE, "インストールできました。取得係が使えます。")
+            elif ok:
+                messagebox.showwarning(APP_TITLE, "インストールは終わりましたが、取得係を読み込めませんでした。\n\n" + agent.reason)
+            else:
+                messagebox.showerror(APP_TITLE, "インストールできませんでした。\n\n" + detail)
+            refresh()
+
+        threading.Thread(target=work, daemon=True).start()
+
     def refresh() -> None:
+        if installing["now"]:
+            return      # インストール中の表示を上書きしない
+        install_button.state(["!disabled"] if agent.core is None and agent.reason != "読み込み中です" else ["disabled"])
         if agent.core is None:
             agent_var.set("取得係(外出先からこのPCに取得させる機能): 使えません。" + agent.reason)
         elif not agent.has_credentials():
@@ -900,7 +960,12 @@ def run_gui(config: dict) -> None:
     ttk.Button(frame, text="作り直す", command=renew_token).grid(row=3, column=2, sticky="e")
     ttk.Button(frame, text="参照…", command=choose_folder).grid(row=5, column=2, sticky="e")
     ttk.Button(frame, text="適用", command=apply_settings).grid(row=6, column=2, sticky="e")
-    ttk.Button(frame, text="鍵を読み込む…", command=load_key).grid(row=10, column=2, sticky="e")
+    installing = {"now": False}
+    agent_buttons = ttk.Frame(frame)
+    agent_buttons.grid(row=10, column=2, sticky="e")
+    install_button = ttk.Button(agent_buttons, text="ライブラリを入れる", command=install_libs)
+    install_button.pack(fill="x")
+    ttk.Button(agent_buttons, text="鍵を読み込む…", command=load_key).pack(fill="x", pady=(4, 0))
     update_button = ttk.Button(frame, text="アップデートを確認", command=check_update)
     update_button.grid(row=11, column=2, sticky="e", pady=(8, 0))
 
