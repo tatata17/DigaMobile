@@ -1,6 +1,8 @@
 package jp.tatata.digamobile
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.PendingIntent
@@ -235,6 +237,7 @@ class MainActivity : Activity() {
     private var updateMessage = ""
     private val updateApi = "https://api.github.com/repos/tatata17/Rokuga-Bin/releases/latest"
     private val installAction = "jp.tatata.digamobile.INSTALL_STATUS"
+    private var queueEditing = false                    // 保存リストの「消すモード」(長押しで入る)
     private var pcJob: JSONObject? = null               // 自宅PCが進めている取得の様子(最後に聞いた時点)
     private var pcJobText = ""
     private var pcPolling = false
@@ -570,8 +573,18 @@ class MainActivity : Activity() {
         val up = secondaryButton("↑ 上のフォルダ") { goUp() }
         setEnabledLook(up, t.folder != "0")
         val hasRecordings = (0 until t.entries.length()).any { t.entries.getJSONObject(it).optString("kind") != "container" }
-        if (hasRecordings) addBlock(buttonRow(up, secondaryButton("並び替え ▾") { chooseSort() }), 8)
-        else addBlock(up, 8)
+        if (hasRecordings) {
+            addBlock(buttonRow(up, secondaryButton("並び替え ▾") { chooseSort() }), 8)
+            // このフォルダの録画をまとめて選ぶ。全部選んであるときは、解除のボタンになる
+            val here = (0 until t.entries.length()).map { t.entries.getJSONObject(it) }.filter { it.optString("kind") != "container" }
+            val keyOf = { item: JSONObject -> t.server.optString("location") + "|" + item.optString("id") }
+            val allChosen = here.all { selected.containsKey(keyOf(it)) }
+            addBlock(secondaryButton(if (allChosen) "このフォルダの選択を解除" else "すべて選択（${here.size} 件）") {
+                if (allChosen) here.forEach { selected.remove(keyOf(it)) }
+                else here.forEach { selected[keyOf(it)] = JSONObject(it.toString()).put("location", t.server.optString("location")).put("server", t.server.optString("name")).put("via_pc", t.viaPc) }
+                showTab("rec")
+            }, 8)
+        } else addBlock(up, 8)
         if (t.loading) { note("読み込んでいます…"); updateSelectAction(); return }
         if (t.entries.length() == 0) note("このフォルダには何もありません。")
         val folders = ArrayList<JSONObject>(); val recordings = ArrayList<JSONObject>()
@@ -803,6 +816,7 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Android API; kept so the back button works on all supported versions")
     override fun onBackPressed() {
+        if (tab == "queue" && queueEditing) { queueEditing = false; showTab("queue"); return }
         // フォルダの中にいるときは1つ上へ。いきなりアプリを閉じない
         if (tab == "rec") {
             if (currentBrowse() != null && goUp()) return
@@ -841,7 +855,7 @@ class MainActivity : Activity() {
         val tree = treeUri()
         if (saveMode != 2) note(if (tree != null) "保存先: ${Saf.label(tree)}" else "保存先: アプリ内（アプリをアンインストールすると録画も消えます。「設定」で保存先フォルダを選べます）")
         renderPcJob()
-        if (queue.isEmpty()) note("まだ何も入っていません。「レコーダー」で録画を選んで追加してください。")
+        if (queue.isEmpty()) { queueEditing = false; note("まだ何も入っていません。「レコーダー」で録画を選んで追加してください。") }
         queue.forEachIndexed { i, item ->
             val state = item.optString("state", "wait")
             val (chipText, chipColor) = when (state) {
@@ -851,21 +865,44 @@ class MainActivity : Activity() {
                 "fail" -> "失敗" to cBad
                 else -> (if (item.optBoolean("via_pc")) "自宅PCに頼む" else "待機中") to cSub
             }
+            val removable = state != "run"      // 取得中の1本だけは消せない(止めるなら「中断」)
             addBlock(card().apply {
                 val top = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
                 top.addView(label("${i + 1}. ${item.optString("title")}", 15f, cText, true), LinearLayout.LayoutParams(0, -2, 1f))
-                top.addView(chip(chipText, chipColor), LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+                if (queueEditing && removable) {
+                    // 消すモード: 右端の×を押すと、確認なしでリストから外す
+                    top.addView(TextView(this@MainActivity).apply {
+                        text = "×"; textSize = 20f; gravity = Gravity.CENTER; setTextColor(0xFFFFFFFF.toInt())
+                        background = RippleDrawable(ColorStateList.valueOf(0x33000000), rounded(cBad, 16), null)
+                        setOnClickListener {
+                            item.put("skip", true)      // 取得の途中でも、まだ始まっていなければ飛ばされる
+                            TransferState.queue.remove(item)
+                            if (TransferState.queue.none { it.optString("state", "wait") != "run" }) queueEditing = false
+                            showTab("queue")
+                        }
+                    }, LinearLayout.LayoutParams(dp(32), dp(32)).apply { leftMargin = dp(8) })
+                } else top.addView(chip(chipText, chipColor), LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+                setOnLongClickListener { if (!queueEditing) { queueEditing = true; showTab("queue") }; true }
+                if (queueEditing && removable) {
+                    val wiggle = ObjectAnimator.ofFloat(this, "rotation", -0.7f, 0.7f).apply {
+                        duration = 110; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; startDelay = (i % 3) * 35L
+                    }
+                    addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                        override fun onViewAttachedToWindow(v: View) { wiggle.start() }
+                        override fun onViewDetachedFromWindow(v: View) { wiggle.cancel() }
+                    })
+                }
                 addView(top)
                 addView(label("${item.optString("server")} / ${shortDate(item.optString("date"))}  ${formatSize(item.optLong("size"))}", 12f, cSub))
                 val message = item.optString("message")
                 if (message.isNotBlank()) addView(label(message, 12f, if (state == "done") cGood else if (state == "fail") cBad else cWarn).apply { setPadding(0, dp(4), 0, 0); setTextIsSelectable(true) })
-                if (!busy) addView(TextView(this@MainActivity).apply {
-                    text = "リストから外す"; textSize = 12f; setTextColor(cPrimary); setPadding(0, dp(8), dp(12), 0)
-                    setOnClickListener { TransferState.queue.remove(item); showTab("queue") }
-                })
             }, 8)
         }
-        if (queue.isNotEmpty() && !busy) {
+        if (queue.isNotEmpty()) {
+            if (queueEditing) addBlock(primaryButton("消すモードを終わる") { queueEditing = false; showTab("queue") }, 12)
+            else note("項目を長押しすると、消すモードになります（×で外せます）。")
+        }
+        if (queue.isNotEmpty() && !busy && !queueEditing) {
             addBlock(buttonRow(
                 secondaryButton("終わったものを消す") { TransferState.queue.removeAll { it.optString("state") == "done" }; showTab("queue") },
                 secondaryButton("すべて消す") { TransferState.queue.clear(); showTab("queue") }
@@ -924,6 +961,7 @@ class MainActivity : Activity() {
             var success = 0; var failed = 0; var notes = 0; var stopped = false
             for ((idx, item) in items.withIndex()) {
                 if (TransferState.cancelRequested.get()) { stopped = true; break }
+                if (item.optBoolean("skip")) continue       // 待っている間にリストから外された
                 val title = item.optString("title", "recording")
                 val safeTitle = title.replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").take(70).ifBlank { "recording" }
                 val dest = File(outDir, "${safeTitle}_${System.currentTimeMillis()}.ts")

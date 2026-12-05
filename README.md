@@ -1,10 +1,14 @@
 # 録画便（Rokuga-Bin）
 
-レコーダーの録画をスマホで受け取り、自宅のPCまで届けるAndroidアプリです。
+レコーダーの録画をスマホで受け取り、好きな場所へ届けるAndroidアプリです。
 
 - 同じWi-Fiにあるレコーダーを探して、録画を選んで取得します。
-- 取得した録画は、Tailscale経由で自宅PC（外付けHDDも可）へ送れます。外出先からでも送れます。
+- 届け先は選べます。スマホ本体、SDカードやUSBでつないだ外付けHDD、そして離れた場所にあるPC（Tailscale経由）です。
+- PCは自宅のものに限りません。PC受信ソフトを動かしているPCなら、職場や知人宅のPCでも届け先にできます。
 - 取得しながら同時に送る、スマホに保存せず直接送る、といった方法も選べます。
+- 外出先から、自宅のPCに頼んで自宅のレコーダーの録画を取得させることもできます。
+
+アプリの画面や以下の説明では、届け先のPCを「自宅PC」と呼んでいます。PC受信ソフトを動かしているPCのことで、置き場所は自宅でなくてもかまいません（「自宅PC経由の取得」だけは、レコーダーと同じ家にあるPCが必要です）。
 
 開発中のアプリです。作者の環境で動かしながら作っているもので、動作の保証はありません。
 
@@ -13,10 +17,10 @@
 | 入れるもの | 入れる場所 | 入手先 |
 | --- | --- | --- |
 | アプリ本体（`Rokuga-Bin-x.y.z.apk`） | スマホ | [最新のリリース](https://github.com/tatata17/Rokuga-Bin/releases/latest) |
-| PC受信ソフト（`diga_pc_receiver.pyw`） | 自宅のPC | [直接ダウンロード](https://github.com/tatata17/Rokuga-Bin/releases/latest/download/diga_pc_receiver.pyw) / [ソース](pc_receiver/diga_pc_receiver.pyw) |
-| PC用一式（`Rokuga-Bin-PC.zip`） | 自宅のPC | [直接ダウンロード](https://github.com/tatata17/Rokuga-Bin/releases/latest/download/Rokuga-Bin-PC.zip) |
+| PC受信ソフト（`diga_pc_receiver.pyw`） | 届け先のPC | [直接ダウンロード](https://github.com/tatata17/Rokuga-Bin/releases/latest/download/diga_pc_receiver.pyw) / [ソース](pc_receiver/diga_pc_receiver.pyw) |
+| PC用一式（`Rokuga-Bin-PC.zip`） | レコーダーと同じ家にあるPC | [直接ダウンロード](https://github.com/tatata17/Rokuga-Bin/releases/latest/download/Rokuga-Bin-PC.zip) |
 
-PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です。外出先から自宅のレコーダーの録画を取得したい場合（自宅PC経由の取得）は、PC用一式のほうを使います。
+PC受信ソフトは、PCへ送る機能を使うときだけ必要です。外出先から自宅のレコーダーの録画を取得したい場合（自宅PC経由の取得）は、PC用一式のほうを使います。
 
 ## 必要なもの
 
@@ -42,6 +46,8 @@ PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です�
 
 操作のこつ:
 
+- 録画の一覧では「すべて選択」で、そのフォルダの録画をまとめて選べます。
+- 保存リストの項目を長押しすると「消すモード」になり、右端の×で確認なしに外せます。取得の途中でも、まだ始まっていない項目は外せます。
 - 画面を左右に指でずらすと、隣の画面（レコーダー／保存リスト／保存済み／設定）へ切り替わります。
 - フォルダを長押しすると、新しいタブで開きます。開いているフォルダは画面上部に並び、「＋」で別のレコーダーも開けます。
 - 「並び替え」で、録画を日付・タイトル・サイズ・時間の順に並べ替えられます。
