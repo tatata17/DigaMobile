@@ -1,0 +1,42 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'com.chaquo.python'
+}
+
+android {
+    namespace 'jp.tatata.digamobile'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'jp.tatata.digamobile'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.13'
+        buildPython 'python3'
+        pip {
+            options '--extra-index-url', 'https://pypi.flet.dev'
+            // Temporary Android wheels: upstream minimums are newer than the published CPython 3.13 ARM64 wheels.
+            // These versions are API-compatible candidates only; device validation is still required.
+            install 'aiohttp==3.14.0'
+            install 'cryptography==43.0.1'
+            install 'ecdsa>=0.19.2,<1.0.0'
+            install 'ifaddr>=0.2.0'
+            install 'pydantic>=2.14.3'
+            install 'pydantic-settings>=2.16.2'
+        }
+    }
+}
