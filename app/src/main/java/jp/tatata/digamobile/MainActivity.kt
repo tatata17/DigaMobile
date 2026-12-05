@@ -149,7 +149,7 @@ class MainActivity : Activity() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var updateInfo: JSONObject? = null
     private var updateMessage = ""
-    private val updateApi = "https://api.github.com/repos/tatata17/DigaMobile/releases/latest"
+    private val updateApi = "https://api.github.com/repos/tatata17/Rokuga-Bin/releases/latest"
     private val installAction = "jp.tatata.digamobile.INSTALL_STATUS"
     private val CREATE_EXPORT = 501
     private val OPEN_CREDENTIALS = 502
@@ -273,7 +273,7 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(cBackground) }
 
         val header = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(cPrimary); setPadding(dp(16), dp(12), dp(16), dp(12)) }
-        header.addView(label("DIGA 録画取得", 20f, 0xFFFFFFFF.toInt(), true))
+        header.addView(label("録画便", 20f, 0xFFFFFFFF.toInt(), true))
         root.addView(header)
 
         val statusCard = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(cCard); setPadding(dp(16), dp(10), dp(16), dp(10)) }
@@ -777,7 +777,7 @@ class MainActivity : Activity() {
         }
         fun show(text: String, color: Int) { result.text = text; result.setTextColor(color); result.visibility = View.VISIBLE }
         addBlock(card().apply {
-            addView(label("PCで「DigaMobile PC受信」を起動し、その画面の3つを入力します。スマホとPCの両方でTailscaleを接続しておきます。", 12f, cSub).apply { setPadding(0, 0, 0, dp(8)) })
+            addView(label("PCで「録画便 PC受信」（diga_pc_receiver.pyw）を起動し、その画面の3つを入力します。スマホとPCの両方でTailscaleを接続しておきます。", 12f, cSub).apply { setPadding(0, 0, 0, dp(8)) })
             addView(label("PCのアドレス", 12f, cSub)); addView(host)
             addView(label("ポート", 12f, cSub)); addView(port)
             addView(label("合言葉", 12f, cSub)); addView(token)
@@ -841,7 +841,7 @@ class MainActivity : Activity() {
                 val conn = URL(updateApi).openConnection() as HttpURLConnection
                 conn.connectTimeout = 15000; conn.readTimeout = 15000
                 conn.setRequestProperty("Accept", "application/vnd.github+json")
-                conn.setRequestProperty("User-Agent", "DigaMobile")
+                conn.setRequestProperty("User-Agent", "Rokuga-Bin")
                 try {
                     val code = conn.responseCode
                     if (code == 404) "まだ公開されている版がありません。"
@@ -877,7 +877,7 @@ class MainActivity : Activity() {
                 val target = File(cacheDir, "update.apk")
                 val conn = URL(info.optString("url")).openConnection() as HttpURLConnection
                 conn.connectTimeout = 15000; conn.readTimeout = 30000
-                conn.setRequestProperty("User-Agent", "DigaMobile")
+                conn.setRequestProperty("User-Agent", "Rokuga-Bin")
                 try {
                     if (conn.responseCode != 200) throw RuntimeException("ダウンロードできませんでした（応答: ${conn.responseCode}）")
                     val total = if (conn.contentLengthLong > 0) conn.contentLengthLong else info.optLong("size")

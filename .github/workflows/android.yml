@@ -76,14 +76,14 @@ jobs:
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          NAME="DigaMobile-${VERSION:-dev}.apk"
+          NAME="Rokuga-Bin-${VERSION:-dev}.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "$NAME"
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/35.* | head -1)
           "$BUILD_TOOLS/apksigner" verify --print-certs "$NAME" | grep -i "SHA-256" || true
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: diga-mobile-debug-apk
+          name: rokuga-bin-apk
           path: ${{ steps.apk.outputs.name }}
       - name: Publish release
         if: steps.ver.outputs.version != ''
@@ -95,5 +95,5 @@ jobs:
           if gh release view "v$VERSION" > /dev/null 2>&1; then
             gh release upload "v$VERSION" "$APK" --clobber
           else
-            gh release create "v$VERSION" "$APK" --title "DigaMobile $VERSION" --generate-notes --target "$GITHUB_SHA"
+            gh release create "v$VERSION" "$APK" --title "録画便 $VERSION" --generate-notes --target "$GITHUB_SHA"
           fi

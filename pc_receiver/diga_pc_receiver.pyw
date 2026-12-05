@@ -1,6 +1,6 @@
-"""DigaMobile PC受信ソフト.
+"""録画便 PC受信ソフト.
 
-スマホのDigaMobileアプリから送られてくる録画ファイル(.ts と .ts.diga.json)を受け取り、
+スマホの「録画便」アプリから送られてくる録画ファイル(.ts と .ts.diga.json)を受け取り、
 指定したフォルダ(外付けHDDでも可)に保存する。Python標準ライブラリだけで動く。
 
 使い方: このファイルをダブルクリックして起動する。
@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-APP_TITLE = "DigaMobile PC受信"
+APP_TITLE = "録画便 PC受信"
 DEFAULT_PORT = 8765
 MAX_CHUNK = 64 * 1024 * 1024
 PART_SUFFIX = ".part"

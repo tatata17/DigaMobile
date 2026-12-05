@@ -1,4 +1,6 @@
-# DIGA録画取得 Android版（開発中）
+# 録画便（Rokuga-Bin）Android版（開発中）
+
+レコーダーの録画をスマホで受け取り、自宅PCまで届けるアプリです。旧名は「DIGA録画取得」（DigaMobile）。アプリの内部ID `jp.tatata.digamobile` は、上書き更新を続けられるよう旧名のままにしています。
 
 対象: Android 8.0以降 / ARM64。主な確認対象は Sony SOG06 / Android 14、Panasonic TZ-BT9000BW。
 
