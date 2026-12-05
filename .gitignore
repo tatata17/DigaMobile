@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.gradle/
+build/
+local.properties
+pc_receiver/diga_pc_receiver.json

@@ -427,3 +427,229 @@ def self_test(data_dir: str) -> str:
     except Exception as ex:
         return _result(False, checks=checks, error=_safe_error(ex))
     return _result(True, checks=checks)
+
+
+# ---------------------------------------------------------------- 自宅PCへの送信
+# pc_receiver/diga_pc_receiver.pyw が相手。Tailscale経由のHTTPで、途中から再開できる形で送る。
+
+_PC_CHUNK = 2 * 1024 * 1024
+_PC_MAX_RETRIES = 8
+
+
+class _PcError(Exception):
+    pass
+
+
+class _PcCancelled(Exception):
+    pass
+
+
+def _pc_port(port: str) -> int:
+    try:
+        value = int(str(port).strip())
+    except ValueError:
+        raise _PcError("ポート番号が数字ではありません") from None
+    if not (1 <= value <= 65535):
+        raise _PcError("ポート番号が範囲外です")
+    return value
+
+
+class _PcLink:
+    """PC受信ソフトとの接続。切れたら次の要求で自動的につなぎ直す."""
+
+    def __init__(self, host: str, port: str, token: str):
+        self.host, self.port, self.token = host.strip(), _pc_port(port), token.strip()
+        if not self.host:
+            raise _PcError("PCのアドレスが設定されていません")
+        self.conn = None
+
+    def close(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+    def request(self, method: str, path: str, params: dict[str, Any], body: bytes = b"", timeout: float = 60.0) -> dict[str, Any]:
+        import http.client
+        from urllib.parse import urlencode
+        if self.conn is None:
+            self.conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            self.conn.timeout = timeout
+            if self.conn.sock is not None:
+                self.conn.sock.settimeout(timeout)
+            headers = {"X-Diga-Token": self.token, "Content-Length": str(len(body))}
+            self.conn.request(method, path + ("?" + urlencode(params) if params else ""), body=body, headers=headers)
+            response = self.conn.getresponse()
+            raw = response.read()
+            if response.will_close:
+                self.close()
+        except BaseException:
+            self.close()
+            raise
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            raise _PcError(f"PCからの応答を読めません (HTTP {response.status})。アドレスとポートがPC受信ソフトのものか確認してください") from None
+        payload["_status"] = response.status
+        return payload
+
+
+def _pc_check(payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("ok"):
+        return payload
+    raise _PcError(str(payload.get("message") or payload.get("error") or f"HTTP {payload.get('_status')}"))
+
+
+def _pc_network_message(ex: BaseException) -> str:
+    return ("自宅PCに接続できません。スマホとPCの両方でTailscaleが接続中か、"
+            f"PC受信ソフトが起動しているか確認してください ({type(ex).__name__}: {ex})")
+
+
+def pc_ping(data_dir: str, host: str, port: str, token: str) -> str:
+    import http.client
+    _paths(data_dir)
+    link = None
+    try:
+        link = _PcLink(host, port, token)
+        state = _pc_check(link.request("GET", "/ping", {}, timeout=15.0))
+        return _result(True, folder_ok=bool(state.get("folder_ok")), folder=state.get("folder", ""),
+                       free=state.get("free", 0), message=state.get("message", ""))
+    except (OSError, http.client.HTTPException) as ex:
+        _LOG.warning("stage=pc_ping network error %s", type(ex).__name__)
+        return _result(False, error={"type": "接続エラー", "message": _pc_network_message(ex), "traceback": ""})
+    except Exception as ex:
+        return _result(False, error=_safe_error(ex))
+    finally:
+        if link is not None:
+            link.close()
+
+
+def _pc_wait(root: Path, seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if (root / _CANCEL_NAME).exists():
+            raise _PcCancelled("ユーザー操作で中断されました")
+        time.sleep(0.25)
+
+
+def _pc_send_one(link: _PcLink, root: Path, path: Path, base: int, grand_total: int) -> str:
+    """1ファイルを送る。戻り値は 'sent' か 'already'."""
+    import hashlib
+    import http.client
+    size = path.stat().st_size
+    name = path.name
+    progress_path = root / _PROGRESS_NAME
+    last = 0.0
+
+    def report(sent: int, force: bool = False) -> None:
+        nonlocal last
+        now = time.monotonic()
+        if force or now - last >= 0.4:
+            last = now
+            progress_path.write_text(json.dumps({"written": base + sent, "total": grand_total}), encoding="utf-8")
+
+    def query() -> dict[str, Any]:
+        return _pc_check(link.request("GET", "/status", {"name": name, "size": size}, timeout=30.0))
+
+    failures = 0
+    offset = None
+    with open(path, "rb") as fh:
+        while True:
+            if (root / _CANCEL_NAME).exists():
+                raise _PcCancelled("ユーザー操作で中断されました")
+            try:
+                if offset is None:
+                    state = query()
+                    if state.get("done"):
+                        report(size, force=True)
+                        return "already"
+                    if state.get("final_size") is not None:
+                        raise _PcError(f"同じ名前でサイズの違うファイルがPC側に既にあります: {name}")
+                    offset = int(state.get("received") or 0)
+                    if offset > size:
+                        _pc_check(link.request("POST", "/reset", {"name": name}, timeout=30.0))
+                        offset = 0
+                    if int(state.get("free") or 0) < (size - offset) + 64 * 1024 * 1024:
+                        raise _PcError("PC側の保存先の空き容量が足りません")
+                    report(offset, force=True)
+                if offset >= size:
+                    break
+                fh.seek(offset)
+                chunk = fh.read(_PC_CHUNK)
+                if not chunk:
+                    raise _PcError("送信中にスマホ側のファイルが短くなりました")
+                reply = link.request("PUT", "/chunk", {"name": name, "offset": offset}, body=chunk, timeout=180.0)
+                if reply.get("error") in ("offset_mismatch", "short_body"):
+                    offset = None  # PC側の受信済みサイズを聞き直して続きから
+                    continue
+                offset = int(_pc_check(reply)["received"])
+                failures = 0
+                report(offset)
+            except (OSError, http.client.HTTPException) as ex:
+                failures += 1
+                _LOG.warning("stage=pc_send network error attempt=%d %s", failures, type(ex).__name__)
+                if failures > _PC_MAX_RETRIES:
+                    raise _PcError(_pc_network_message(ex)) from None
+                offset = None
+                _pc_wait(root, min(2.0 ** failures, 30.0))
+        link.close()  # 照合用の計算に時間がかかるので、いったん接続を閉じておく
+        digest = hashlib.sha256()
+        fh.seek(0)
+        for block in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+            if (root / _CANCEL_NAME).exists():
+                raise _PcCancelled("ユーザー操作で中断されました")
+            digest.update(block)
+    report(size, force=True)
+    for attempt in range(1, 4):
+        try:
+            _pc_check(link.request("POST", "/finish", {"name": name, "size": size, "sha256": digest.hexdigest()}, timeout=1800.0))
+            return "sent"
+        except (OSError, http.client.HTTPException) as ex:
+            _LOG.warning("stage=pc_send finish network error attempt=%d %s", attempt, type(ex).__name__)
+            if attempt == 3:
+                raise _PcError(_pc_network_message(ex)) from None
+            _pc_wait(root, 5.0 * attempt)
+    return "sent"
+
+
+def pc_send(data_dir: str, host: str, port: str, token: str, file_path: str) -> str:
+    """保存済みTSと、あれば番組情報(.diga.json)を自宅PCへ送る。スマホ側のファイルは消さない."""
+    root, _ = _paths(data_dir)
+    source = Path(file_path)
+    (root / _CANCEL_NAME).unlink(missing_ok=True)
+    (root / _PROGRESS_NAME).write_text(json.dumps({"written": 0, "total": None}), encoding="utf-8")
+    _LOG.info("stage=pc_send start name=%s", source.name)
+    link = None
+    try:
+        if not source.is_file():
+            raise _PcError(f"ファイルが見つかりません: {source.name}")
+        files = [source]
+        sidecar = Path(str(source) + ".diga.json")
+        if sidecar.is_file():
+            files.append(sidecar)
+        grand_total = sum(f.stat().st_size for f in files)
+        link = _PcLink(host, port, token)
+        outcomes = []
+        base = 0
+        for f in files:
+            outcomes.append(_pc_send_one(link, root, f, base, grand_total))
+            base += f.stat().st_size
+        (root / _PROGRESS_NAME).write_text(json.dumps({"written": grand_total, "total": grand_total, "done": True}), encoding="utf-8")
+        _LOG.info("stage=pc_send complete name=%s bytes=%d outcome=%s", source.name, grand_total, outcomes[0])
+        return _result(True, name=source.name, bytes=grand_total, already=outcomes[0] == "already")
+    except _PcCancelled as ex:
+        _LOG.warning("stage=pc_send cancelled")
+        return _result(False, cancelled=True, error={"type": "中断", "message": str(ex), "traceback": ""})
+    except _PcError as ex:
+        _LOG.warning("stage=pc_send failed %s", ex)
+        return _result(False, error={"type": "送信エラー", "message": str(ex), "traceback": ""})
+    except BaseException as ex:
+        _LOG.exception("stage=pc_send failed")
+        return _result(False, error=_safe_error(ex))
+    finally:
+        if link is not None:
+            link.close()
+        (root / _CANCEL_NAME).unlink(missing_ok=True)

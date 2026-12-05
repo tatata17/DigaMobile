@@ -18,6 +18,7 @@
 - ログローテーション、例外スタックトレース、ログ書き出し
 - credentials.envのファイル選択読み込み。鍵はアプリの内部領域に保存し、画面・ログには出さない
 - SSDP検索時のAndroid Wi-Fi MulticastLock
+- 保存済みTSを自宅PCへ送る機能（Tailscale経由、途中再開、SHA-256照合。PC側は `pc_receiver/` の受信ソフト）
 
 ## 未完了・未検証
 

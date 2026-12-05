@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.text.InputType
 import android.view.WindowManager
 import android.view.Gravity
 import android.view.View
@@ -43,6 +44,7 @@ class MainActivity : Activity() {
     private var pendingExportName = "recording.ts"
     private var currentMode = "browse"
     private var writeSidecar = true
+    private var progressLabel = "受信"
     private val progressPoll = object : Runnable {
         override fun run() {
             if (!active.get()) return
@@ -54,7 +56,7 @@ class MainActivity : Activity() {
                     val written = p.optLong("written")
                     val total = p.optLong("total")
                     val pct = if (total > 0) " (${(written * 100 / total).coerceIn(0, 100)}%)" else ""
-                    status.text = if (done) "受信完了" else "受信中: ${formatSize(written)}${if (total > 0) " / ${formatSize(total)}" else ""}$pct"
+                    status.text = if (done) "${progressLabel}完了" else "${progressLabel}中: ${formatSize(written)}${if (total > 0) " / ${formatSize(total)}" else ""}$pct"
                 }
             } catch (_: Throwable) {}
             main.postDelayed(this, 700)
@@ -89,6 +91,7 @@ class MainActivity : Activity() {
         top.addView(actionButton("レコーダー検索") { discover() })
         top.addView(actionButton("鍵を読み込む") { openCredentials() })
         top.addView(actionButton("ログ出力") { exportLogs() })
+        top.addView(actionButton("PC設定") { showPcSettings() })
         val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         nav.addView(actionButton("上のフォルダ") { goUp() })
         nav.addView(actionButton("保存リスト") { showQueue() })
@@ -232,6 +235,7 @@ class MainActivity : Activity() {
         if (saveQueue.isEmpty()) { setStatus("保存リストが空です"); return }
         if (!File(dataDir, "pydtcpip/credentials.env").isFile) { setStatus("先に資格情報ファイルを読み込んでください"); return }
         active.set(true)
+        progressLabel = "受信"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         transferWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DigaMobile:transfer").apply { acquire(6 * 60 * 60 * 1000L) }
@@ -269,7 +273,7 @@ class MainActivity : Activity() {
     private fun cancelSave() {
         try {
             File(dataDir, "cancel.request").writeText("cancel")
-            setStatus("中断要求を送りました。現在の受信チャンク処理後に停止します")
+            setStatus("中断要求を送りました。現在の処理の区切りで停止します")
         } catch (t: Throwable) { setStatus("中断要求に失敗: ${t.message}") }
     }
 
@@ -281,14 +285,114 @@ class MainActivity : Activity() {
             savedRows = r.optJSONArray("rows") ?: JSONArray()
             currentMode = "saved"; content.removeAllViews()
             content.addView(TextView(this).apply { text = "保存済み (${savedRows.length()} 件)"; textSize = 18f })
+            if (savedRows.length() > 0) content.addView(actionButton("すべて自宅PCへ送る") {
+                sendToPc((0 until savedRows.length()).map { savedRows.getJSONObject(it) })
+            })
             for (i in 0 until savedRows.length()) {
                 val item = savedRows.getJSONObject(i)
                 val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0,8,0,8) }
                 row.addView(TextView(this).apply { text = "${item.optString("title")}\n${item.optString("date")}  ${formatSize(item.optLong("size"))}\n${item.optString("name")}"; textSize = 13f })
                 row.addView(actionButton("このTSを端末へ書き出す") { exportFile(File(item.optString("path")), "video/mp2t", item.optString("name")) })
+                row.addView(actionButton("自宅PCへ送る") { sendToPc(listOf(item)) })
                 content.addView(row)
             }
             setStatus("保存済み: ${savedRows.length()} 件")
+        }
+    }
+
+    private fun pcPrefs() = getSharedPreferences("pc_send", MODE_PRIVATE)
+
+    private fun showPcSettings() {
+        if (active.get()) return
+        currentMode = "pc"; content.removeAllViews()
+        val prefs = pcPrefs()
+        fun field(hint: String, value: String, type: Int) = EditText(this).apply {
+            this.hint = hint; setText(value); inputType = type; setSingleLine(true); textSize = 15f
+        }
+        val host = field("PCのアドレス (例: 100.101.102.103)", prefs.getString("host", "") ?: "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val port = field("ポート", prefs.getString("port", "8765") ?: "8765", InputType.TYPE_CLASS_NUMBER)
+        val token = field("合言葉", prefs.getString("token", "") ?: "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        fun store() {
+            prefs.edit().putString("host", host.text.toString().trim()).putString("port", port.text.toString().trim())
+                .putString("token", token.text.toString().trim()).apply()
+        }
+        content.addView(TextView(this).apply {
+            text = "自宅PCへの送信設定\nPCで「DigaMobile PC受信」を起動し、その画面に出ている3つを入力してください。スマホとPCの両方でTailscaleを接続しておきます。"
+            textSize = 14f; setPadding(8,8,8,8)
+        })
+        content.addView(TextView(this).apply { text = "PCのアドレス"; textSize = 12f }); content.addView(host)
+        content.addView(TextView(this).apply { text = "ポート"; textSize = 12f }); content.addView(port)
+        content.addView(TextView(this).apply { text = "合言葉"; textSize = 12f }); content.addView(token)
+        val result = TextView(this).apply { textSize = 14f; setPadding(8,12,8,8) }
+        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        buttons.addView(actionButton("保存") { store(); setStatus("PC設定を保存しました") })
+        buttons.addView(actionButton("保存して接続テスト") {
+            store(); result.text = ""; setStatus("自宅PCに接続しています…")
+            runPython("pc_ping", dataDir.absolutePath, host.text.toString().trim(), port.text.toString().trim(), token.text.toString().trim()) { raw ->
+                val r = JSONObject(raw)
+                if (!r.optBoolean("ok")) {
+                    setStatus("接続テスト失敗"); result.text = r.optJSONObject("error")?.optString("message") ?: raw
+                } else if (!r.optBoolean("folder_ok")) {
+                    setStatus("PCには接続できましたが、保存先が使えません")
+                    result.text = "PC側の保存先フォルダが見つかりません。外付けHDDの接続か、PC受信ソフトの保存先設定を確認してください。\n保存先: ${r.optString("folder")}"
+                } else {
+                    setStatus("接続テスト成功")
+                    result.text = "自宅PCに接続できました。\n保存先: ${r.optString("folder")}\n空き容量: ${formatSize(r.optLong("free"))}"
+                }
+            }
+        })
+        content.addView(buttons); content.addView(result)
+        setStatus("PC設定")
+    }
+
+    private fun sendToPc(items: List<JSONObject>) {
+        if (active.get()) { setStatus("ほかの処理が実行中です"); return }
+        val prefs = pcPrefs()
+        val host = prefs.getString("host", "") ?: ""
+        val port = prefs.getString("port", "8765") ?: "8765"
+        val token = prefs.getString("token", "") ?: ""
+        if (host.isBlank() || token.isBlank()) { setStatus("先に「PC設定」で自宅PCのアドレスと合言葉を設定してください"); return }
+        if (items.isEmpty()) return
+        active.set(true)
+        progressLabel = "送信"
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        transferWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DigaMobile:pcsend").apply { acquire(12 * 60 * 60 * 1000L) }
+        try { File(dataDir, "transfer_progress.json").delete() } catch (_: Throwable) {}
+        setStatus("自宅PCへ送信を開始します（${items.size} 件）")
+        main.postDelayed(progressPoll, 700)
+        worker.execute {
+            var sent = 0
+            var already = 0
+            var cancelled = false
+            val failed = ArrayList<String>()
+            for (item in items) {
+                try {
+                    val raw = python.getModule("android_api").callAttr("pc_send", dataDir.absolutePath, host, port, token, item.optString("path")).toString()
+                    val r = JSONObject(raw)
+                    if (r.optBoolean("ok")) { if (r.optBoolean("already")) already++ else sent++ }
+                    else if (r.optBoolean("cancelled")) { cancelled = true }
+                    else failed.add("${item.optString("title")}: ${r.optJSONObject("error")?.optString("message")}")
+                } catch (t: Throwable) { failed.add("${item.optString("title")}: ${t.message}") }
+                if (cancelled) break
+            }
+            active.set(false)
+            main.removeCallbacks(progressPoll)
+            try { transferWakeLock?.release() } catch (_: Throwable) {}
+            transferWakeLock = null
+            val wasCancelled = cancelled
+            val sentCount = sent
+            val alreadyCount = already
+            main.post {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                setStatus("送信終了: 送信 ${sentCount} 件 / 送信済みだった ${alreadyCount} 件 / 失敗 ${failed.size} 件" + if (wasCancelled) "（中断しました。次回は続きから送ります）" else "")
+                content.removeAllViews()
+                val lines = ArrayList<String>()
+                if (failed.isEmpty() && !wasCancelled) lines.add("すべて自宅PCに届き、内容の一致も確認できました。スマホ側のファイルは残してあります。")
+                if (wasCancelled) lines.add("中断しました。もう一度「自宅PCへ送る」を押すと、続きから送ります。")
+                if (failed.isNotEmpty()) lines.add("失敗した番組:\n" + failed.joinToString("\n"))
+                content.addView(TextView(this).apply { text = lines.joinToString("\n\n"); textSize = 14f; setTextIsSelectable(true) })
+            }
         }
     }
 
