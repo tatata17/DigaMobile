@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 APP_TITLE = "録画便 PC受信"
 DEFAULT_PORT = 8765
 MAX_CHUNK = 64 * 1024 * 1024
+MAX_CONNECTIONS = 8
 PART_SUFFIX = ".part"
 CONFIG_PATH = Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0] else __file__)).with_name("diga_pc_receiver.json")
 _FORBIDDEN_CHARS = set('<>:"/\\|?*')
@@ -40,14 +41,22 @@ def new_token() -> str:
     return "".join(secrets.choice(alphabet) for _ in range(10))
 
 
-def load_config(path: Path = CONFIG_PATH) -> dict:
-    config = {"folder": "", "port": DEFAULT_PORT, "token": ""}
+def _read_config_file(path: Path) -> dict | None:
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            config.update({k: loaded[k] for k in config if k in loaded})
     except (OSError, ValueError):
-        pass
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def load_config(path: Path = CONFIG_PATH) -> dict:
+    """設定を読む。本体が壊れていたら控え(.bak)から戻すので、合言葉が勝手に変わらない."""
+    config = {"folder": "", "port": DEFAULT_PORT, "token": "", "listen": "tailscale"}
+    loaded = _read_config_file(path)
+    if loaded is None:
+        loaded = _read_config_file(path.with_name(path.name + ".bak"))
+    if loaded is not None:
+        config.update({k: loaded[k] for k in config if k in loaded})
     try:
         config["port"] = int(config["port"])
     except (TypeError, ValueError):
@@ -56,6 +65,8 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         config["port"] = DEFAULT_PORT
     config["folder"] = str(config["folder"] or "")
     config["token"] = str(config["token"] or "")
+    if config["listen"] not in ("tailscale", "all"):
+        config["listen"] = "tailscale"
     if not config["token"]:
         config["token"] = new_token()
         save_config(config, path)
@@ -63,8 +74,13 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
 
 
 def save_config(config: dict, path: Path = CONFIG_PATH) -> None:
+    """一時ファイルに書いてから入れ替える(書いている途中で落ちても元の設定が壊れない)."""
+    text = json.dumps(config, ensure_ascii=False, indent=2)
     try:
-        path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(text, encoding="utf-8")
+        os.replace(temp, path)
+        path.with_name(path.name + ".bak").write_text(text, encoding="utf-8")
     except OSError:
         pass
 
@@ -202,6 +218,9 @@ def _drain(stream, length: int) -> None:
 
 # ---------------------------------------------------------------- HTTPサーバー
 
+_BAD_TOKEN_LOCK = threading.Lock()
+
+
 def make_handler(receiver: Receiver):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -233,7 +252,8 @@ def make_handler(receiver: Receiver):
                 token = self.headers.get("X-Diga-Token") or ""
                 if not hmac.compare_digest(token.encode("utf-8"), receiver.config["token"].encode("utf-8")):
                     _drain(self.rfile, length)
-                    time.sleep(1.0)
+                    with _BAD_TOKEN_LOCK:  # 同時に何本つながれても、合言葉の試行は全体で1秒に1回まで
+                        time.sleep(1.0)
                     raise ReceiverError(401, "bad_token", "合言葉がPC側と一致しません")
                 route = (method, url.path)
                 if route == ("GET", "/ping"):
@@ -278,22 +298,60 @@ def make_handler(receiver: Receiver):
     return Handler
 
 
+class _LimitedServer(ThreadingHTTPServer):
+    """同時接続数に上限のあるHTTPサーバー."""
+
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)  # 上限を超えた接続はすぐ切る
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 class ReceiverServer:
     def __init__(self, receiver: Receiver):
         self.receiver = receiver
         self.httpd: ThreadingHTTPServer | None = None
+        self.address = ""   # いま待ち受けているアドレス("" は停止中)
 
-    def start(self) -> None:
+    def wanted_address(self) -> str:
+        """設定に従って、待ち受けるべきアドレスを返す。Tailscaleのみの設定で未接続なら空文字."""
+        if self.receiver.config.get("listen") == "all":
+            return "0.0.0.0"
+        return tailscale_address()
+
+    def start(self) -> bool:
         self.stop()
-        ThreadingHTTPServer.daemon_threads = True
-        self.httpd = ThreadingHTTPServer(("0.0.0.0", int(self.receiver.config["port"])), make_handler(self.receiver))
+        address = self.wanted_address()
+        if not address:
+            return False
+        self.httpd = _LimitedServer((address, int(self.receiver.config["port"])), make_handler(self.receiver))
+        self.address = address
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return True
 
     def stop(self) -> None:
         if self.httpd is not None:
             self.httpd.shutdown()
             self.httpd.server_close()
             self.httpd = None
+        self.address = ""
 
 
 # ---------------------------------------------------------------- Tailscaleアドレス
@@ -344,7 +402,7 @@ def run_gui(config: dict) -> None:
 
     root = tk.Tk()
     root.title(APP_TITLE)
-    root.geometry("620x460")
+    root.geometry("640x500")
     frame = ttk.Frame(root, padding=12)
     frame.pack(fill="both", expand=True)
     frame.columnconfigure(1, weight=1)
@@ -355,6 +413,7 @@ def run_gui(config: dict) -> None:
     port_var = tk.StringVar(value=str(config["port"]))
     token_var = tk.StringVar(value=config["token"])
     server_var = tk.StringVar()
+    listen_all_var = tk.BooleanVar(value=config["listen"] == "all")
 
     ttk.Label(frame, text="スマホのアプリの「PC設定」に、下の3つを入力してください。").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
     ttk.Label(frame, text="PCのアドレス").grid(row=1, column=0, sticky="w")
@@ -367,17 +426,27 @@ def run_gui(config: dict) -> None:
     ttk.Label(frame, text="保存先フォルダ").grid(row=5, column=0, sticky="w")
     ttk.Entry(frame, textvariable=folder_var).grid(row=5, column=1, sticky="ew", padx=6)
     ttk.Label(frame, textvariable=folder_state_var).grid(row=6, column=1, sticky="w", padx=6)
-    ttk.Label(frame, textvariable=server_var).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    ttk.Checkbutton(frame, text="同じLAN内からの接続も受け付ける(通常はオフ。Tailscale経由だけで受け付けます)",
+                    variable=listen_all_var, command=lambda: toggle_listen()).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    ttk.Label(frame, textvariable=server_var, wraplength=580).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
     log_box = tk.Text(frame, height=10, state="disabled")
-    log_box.grid(row=8, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
-    frame.rowconfigure(8, weight=1)
+    log_box.grid(row=9, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+    frame.rowconfigure(9, weight=1)
 
     def start_server() -> None:
         try:
-            server.start()
-            server_var.set(f"受信待機中(ポート {config['port']})。このウィンドウを開いたままにしてください。")
+            if server.start():
+                where = "すべてのネットワーク" if server.address == "0.0.0.0" else f"Tailscale {server.address}"
+                server_var.set(f"受信待機中({where} / ポート {config['port']})。このウィンドウを開いたままにしてください。")
+            else:
+                server_var.set("Tailscaleが接続されていないため、受信を待機できません。Tailscaleを起動すると自動で始まります。")
         except OSError as ex:
             server_var.set(f"受信を開始できません: {ex}(ポート番号を変えてみてください)")
+
+    def toggle_listen() -> None:
+        config["listen"] = "all" if listen_all_var.get() else "tailscale"
+        save_config(config)
+        start_server()
 
     def apply_settings() -> None:
         try:
@@ -408,6 +477,8 @@ def run_gui(config: dict) -> None:
 
     def refresh() -> None:
         address_var.set(tailscale_address() or "(Tailscaleのアドレスが見つかりません。Tailscaleを起動してください)")
+        if server.address != server.wanted_address():
+            start_server()  # Tailscaleがあとからつながった、アドレスが変わった、などに追従する
         state = receiver.ping()
         if state["folder_ok"]:
             folder_state_var.set(f"保存できます(空き {format_size(state['free'])})")
@@ -448,12 +519,15 @@ def run_gui(config: dict) -> None:
 def run_console(config: dict) -> None:
     receiver = Receiver(config, log=lambda m: print(f"{time.strftime('%H:%M:%S')}  {m}", flush=True))
     server = ReceiverServer(receiver)
-    server.start()
-    print(f"受信待機中: アドレス {tailscale_address() or '(Tailscale未検出)'} / ポート {config['port']} / 合言葉 {config['token']}")
-    print(f"保存先: {config['folder'] or '(未設定)'}", flush=True)
+    print(f"ポート {config['port']} / 合言葉 {config['token']} / 保存先: {config['folder'] or '(未設定)'}", flush=True)
     try:
         while True:
-            time.sleep(3600)
+            if server.address != server.wanted_address():
+                if server.start():
+                    print(f"受信待機中: {server.address}", flush=True)
+                else:
+                    print("Tailscaleが接続されていないため待機できません。接続されるまで待ちます。", flush=True)
+            time.sleep(10)
     except KeyboardInterrupt:
         server.stop()
 
@@ -464,6 +538,8 @@ def main() -> None:
     if "--folder" in args:
         config["folder"] = args[args.index("--folder") + 1]
         save_config(config)
+    if "--listen-all" in args:
+        config["listen"] = "all"
     if "--nogui" in args:
         run_console(config)
     else:

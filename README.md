@@ -66,6 +66,8 @@ PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です�
 
 「保存済み」には、スマホにある録画と、自宅PCへ送った記録（スマホから消したものを含む）が出ます。「一覧をCSVで書き出す」で、両方をまとめたCSVを保存できます。
 
+スマホの空きを増やしたいときは、「保存済み」で1件ずつ、または「送信済みの ○ 件をスマホから削除」でまとめて消せます。取得を始める前には、スマホの空き容量が足りそうかを確認します。
+
 ## アップデート
 
 「設定」→「アプリの更新」→「アップデートを確認」で、このリポジトリの最新リリースを調べて更新できます。v0.3.0以降どうしなら、鍵・設定・保存済みの録画を残したまま上書きできます。
@@ -74,13 +76,15 @@ PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です�
 
 - 取得には DTCP-IP の **Stream** だけを使います。録画のコピー回数を消費し得る GET Move は使いません。
 - `credentials.env` はアプリの内部領域に保存し、画面やログには出しません。公開の場所に置いたり、リポジトリに入れたりしないでください。
+- 鍵を読み込み直すときは、選んだファイルが鍵として正しいかを確かめてから入れ替えます。間違ったファイルを選んでも、今の鍵は残ります。
+- PC受信ソフトは、既定ではTailscaleのアドレスだけで接続を受け付けます。
 - 取得した録画は、ご自身で楽しむ範囲で使ってください。
 - 同梱している pydtcpip はMITライセンスですが、DTCP-IPに関する第三者の特許や技術ライセンスまで許諾するものではありません。
 
 ## 確認状況
 
 - 作者の環境（Android 14のスマホ）で、レコーダーからの取得と自宅PCへの接続が動くことを確認しています。
-- 自宅PCへの送信まわり（再開、途中切断、内容の照合、中断など）は、自動テストで確認しています。
+- 自宅PCへの送信まわり（再開、途中切断、内容の照合、中断など）、鍵の読み込み、削除、CSVは、`tests/` の自動テストで確認しています（GitHub Actionsでも毎回実行）。
 - 未確認: 画面を消したままの長時間動作、「直接送る」で回線が遅いときのレコーダー側の挙動、アプリ内アップデート、作者の環境以外の機種。
 - 依存ライブラリのうち aiohttp 3.14.0 と cryptography 43.0.1 は、pydtcpip が求める版（3.14.5 / 50.0.2 以上）より古いものです。Android用に配布されている版がこれしかないための暫定で、互換性は実際に動かして確かめている範囲に限られます。
 
@@ -91,6 +95,7 @@ PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です�
 - `app/` … Androidアプリ。画面はKotlin（`MainActivity.kt`）、通信と保存はPython（`android_api.py`、[Chaquopy](https://chaquo.com/chaquopy/) で同梱）
 - `app/src/main/python/pydtcpip/` … pydtcpip 1.0.3 のソース（[License.txt](License.txt)、[PYDTCPIP_README.md](PYDTCPIP_README.md)、[SOURCE_REFERENCE.md](SOURCE_REFERENCE.md)）
 - `pc_receiver/` … PC受信ソフト（Python標準ライブラリのみ）
+- `tests/` … 自動テスト。`python tests/test_pc_send.py` と `python tests/test_live_send.py` で実行できます（標準ライブラリのみ。レコーダー役は偽物）
 
 ビルド環境: Android Gradle Plugin 8.13.2 / Chaquopy 17.2.0 / CPython 3.13 / `arm64-v8a` / `minSdk 26` / `targetSdk 35`
 
@@ -98,6 +103,7 @@ PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です�
 
 ### ビルドとリリース
 
-- `main` へのpushで、GitHub Actions（`.github/workflows/android.yml`）がAPKをビルドし、Artifactに置きます。
-- Actionsの「Android APK」を版番号（例: `0.4.1`）つきで手動実行するか、`v0.4.1` のようなタグをpushすると、固定の署名鍵でビルドしたAPKとPC受信ソフトがReleasesに公開されます。
+- `main` へのpushで、GitHub Actions（`.github/workflows/android.yml`）がテストを実行し、debugビルドのAPKをArtifactに置きます。
+- Actionsの「Android APK」を版番号（例: `0.4.2`）つきで手動実行するか、`v0.4.2` のようなタグをpushすると、固定の署名鍵で署名したreleaseビルドのAPKとPC受信ソフトがReleasesに公開されます。テストが通らなければ公開されません。
+- 公開用APK（v0.4.1以降）はデバッグ不可のreleaseビルドです。署名の証明書とデバッグ可否は、Actionsのログ（「Name and verify the APK」）で確認できます。
 - 署名鍵はリポジトリのSecrets（`KEYSTORE_BASE64` と `KEYSTORE_PASSWORD`）から読みます。鍵そのものはリポジトリに置きません。

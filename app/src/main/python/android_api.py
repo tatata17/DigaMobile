@@ -10,6 +10,7 @@ import logging
 import logging.handlers
 import os
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -411,8 +412,12 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
                 if not isinstance(recording, Recording):
                     raise RuntimeError("指定されたIDは録画ではありません")
                 target, resource_index, fallback = _choose_resource(recording)
+                size_hint = getattr(target, "cleartext_size", None) or getattr(target, "size", None)
+                if not direct and size_hint:
+                    phone_free = shutil.disk_usage(destination.parent).free
+                    if phone_free < size_hint + 64 * 1024 * 1024:
+                        raise _PcError(f"スマホの空き容量が足りません（必要 約{size_hint / 1024 ** 3:.1f} GB / 空き {phone_free / 1024 ** 3:.1f} GB）")
                 if uploader is not None:
-                    size_hint = getattr(target, "cleartext_size", None) or getattr(target, "size", None)
                     if size_hint and pc_free < size_hint + 64 * 1024 * 1024:
                         raise _PcError("PC側の保存先の空き容量が足りません")
                     uploader.start()
@@ -483,8 +488,8 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
         _LOG.warning("stage=save cancelled during pc send")
         return _result(False, cancelled=True, error={"type": "中断", "message": str(ex), "traceback": ""})
     except _PcError as ex:
-        _LOG.warning("stage=save failed pc send: %s", ex)
-        return _result(False, error={"type": "送信エラー", "message": str(ex), "traceback": ""})
+        _LOG.warning("stage=save stopped: %s", ex)
+        return _result(False, error={"type": "エラー", "message": str(ex), "traceback": ""})
     except BaseException as ex:
         _LOG.exception("stage=save failed")
         return _result(False, error=_safe_error(ex))
@@ -546,6 +551,12 @@ def scan_saved(data_dir: str, recordings_dir: str) -> str:
     return _result(True, rows=rows, sent_rows=sent_rows)
 
 
+def _csv_text(value: Any) -> str:
+    """=, +, -, @ などで始まる文字列は、表計算ソフトが数式として実行しないよう先頭に ' を付ける."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
 def export_csv(data_dir: str, recordings_dir: str, csv_path: str) -> str:
     """スマホにある録画と、自宅PCへ送った録画(スマホから消したものを含む)を1つのCSVに出す."""
     response = json.loads(scan_saved(data_dir, recordings_dir))
@@ -567,11 +578,11 @@ def export_csv(data_dir: str, recordings_dir: str, csv_path: str) -> str:
                              "スマホにある", "自宅PCへ送信済み", "PC送信日時", "取得日時", "パス", "録画ID"])
             for row in lines:
                 size = row.get("size") or 0
-                writer.writerow([row.get("title", ""), row.get("date", ""), row.get("channel", ""),
-                                 f"{size / (1024 ** 3):.2f}", size, row.get("name", ""),
+                writer.writerow([_csv_text(row.get("title", "")), _csv_text(row.get("date", "")), _csv_text(row.get("channel", "")),
+                                 f"{size / (1024 ** 3):.2f}", size, _csv_text(row.get("name", "")),
                                  "はい" if row.get("on_phone") else "いいえ",
                                  "はい" if row.get("pc_sent") else "いいえ", row.get("pc_time", ""),
-                                 row.get("fetched_at", ""), row.get("path", ""), row.get("recording_id", "")])
+                                 row.get("fetched_at", ""), _csv_text(row.get("path", "")), _csv_text(row.get("recording_id", ""))])
         _LOG.info("stage=csv export count=%d", len(lines))
         return _result(True, path=csv_path, count=len(lines))
     except Exception as ex:
@@ -582,6 +593,61 @@ def export_csv(data_dir: str, recordings_dir: str, csv_path: str) -> str:
 def log_path(data_dir: str) -> str:
     _, path = _paths(data_dir)
     return str(path)
+
+
+def import_credentials(data_dir: str, text: str) -> str:
+    """選ばれたファイルの中身を鍵として検証し、問題がなければ今の鍵と入れ替える。
+
+    検証に失敗したときは今の鍵に触らない。鍵の中身は、ログにもエラー文にも出さない。
+    """
+    root, _ = _paths(data_dir)
+    folder = root / "pydtcpip"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "credentials.env"
+    candidate = folder / "credentials.env.new"
+    try:
+        if len(text) > 64 * 1024:
+            raise ValueError("too large")
+        candidate.write_text(text, encoding="utf-8")
+        os.chmod(candidate, 0o600)
+        DeviceStore(folder).load_credentials(candidate)  # 16進として読めるか、証明書と秘密鍵が対になっているかを確かめる
+        os.replace(candidate, target)
+        _LOG.info("stage=credentials imported")
+        return _result(True)
+    except Exception as ex:
+        # 例外の文面には鍵の断片が入り得るので、種類だけを残す
+        _LOG.warning("stage=credentials rejected type=%s", type(ex).__name__)
+        return _result(False, kept_existing=target.is_file(), error={
+            "type": "鍵の検証エラー",
+            "message": "選んだファイルは鍵として読めませんでした（" + type(ex).__name__ + "）。credentials.env かどうか確認してください",
+            "traceback": ""})
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
+def delete_saved(data_dir: str, recordings_dir: str, paths_json: str) -> str:
+    """保存済みの録画(と番組情報)をスマホから消す。録画フォルダの外のファイルには触らない."""
+    root, _ = _paths(data_dir)
+    folder = Path(recordings_dir).resolve()
+    deleted = 0
+    freed = 0
+    skipped = []
+    try:
+        for raw in json.loads(paths_json):
+            path = Path(raw).resolve()
+            if folder not in path.parents or path.suffix.lower() != ".ts" or not path.is_file():
+                skipped.append(Path(raw).name)
+                continue
+            size = path.stat().st_size
+            path.unlink()
+            Path(str(path) + ".diga.json").unlink(missing_ok=True)
+            deleted += 1
+            freed += size
+        _LOG.info("stage=delete_saved deleted=%d skipped=%d bytes=%d", deleted, len(skipped), freed)
+        return _result(True, deleted=deleted, freed=freed, skipped=skipped)
+    except Exception as ex:
+        _LOG.exception("stage=delete_saved failed")
+        return _result(False, deleted=deleted, freed=freed, error=_safe_error(ex))
 
 
 def self_test(data_dir: str) -> str:

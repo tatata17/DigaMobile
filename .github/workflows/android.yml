@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'リリースする版番号 (例: 0.3.0)。空欄ならビルドだけ行う'
+        description: 'リリースする版番号 (例: 0.4.1)。空欄ならビルドだけ行う'
         required: false
         default: ''
   push:
@@ -15,14 +15,33 @@ on:
       - 'settings.gradle'
       - 'gradle.properties'
       - 'pc_receiver/**'
+      - 'tests/**'
       - '.github/workflows/android.yml'
 
+# 既定は読み取りだけ。書き込みは、リリースを公開するジョブにだけ与える
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  tests:
+    name: Python tests
     runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: PC receiver and send tests
+        run: python -I -u tests/test_pc_send.py
+      - name: Fetch-while-sending, history, credentials and delete tests
+        run: python -I -u tests/test_live_send.py
+
+  build:
+    name: Build APK
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      apk: ${{ steps.apk.outputs.name }}
     steps:
       - uses: actions/checkout@v4
       - name: Decide version
@@ -33,7 +52,7 @@ jobs:
           VERSION=""
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION="${GITHUB_REF_NAME#v}"; else VERSION="${INPUT_VERSION#v}"; fi
           if [ -n "$VERSION" ] && ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::版番号は 0.3.0 のような形式にしてください: $VERSION"; exit 1
+            echo "::error::版番号は 0.4.1 のような形式にしてください: $VERSION"; exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Prepare signing key
@@ -70,30 +89,66 @@ jobs:
           DIGA_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           DIGA_VERSION_NAME: ${{ steps.ver.outputs.version }}
         run: |
-          if [ -z "$DIGA_VERSION_NAME" ]; then unset DIGA_VERSION_NAME; fi
-          gradle --no-daemon :app:assembleDebug
-      - name: Name the APK
+          # 版番号つき(リリース)はreleaseビルド、ふだんのpushはdebugビルド
+          if [ -n "$DIGA_VERSION_NAME" ]; then
+            gradle --no-daemon :app:assembleRelease
+          else
+            unset DIGA_VERSION_NAME
+            gradle --no-daemon :app:assembleDebug
+          fi
+      - name: Name and verify the APK
         id: apk
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          NAME="Rokuga-Bin-${VERSION:-dev}.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$NAME"
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/35.* | head -1)
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$NAME" | grep -i "SHA-256" || true
+          if [ -n "$VERSION" ]; then
+            NAME="Rokuga-Bin-$VERSION.apk"
+            cp app/build/outputs/apk/release/app-release.apk "$NAME"
+          else
+            NAME="Rokuga-Bin-dev.apk"
+            cp app/build/outputs/apk/debug/app-debug.apk "$NAME"
+          fi
+          echo "== 署名の証明書 =="
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$NAME" | grep -i "SHA-256"
+          echo "== 版とデバッグ可否 =="
+          BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$NAME")
+          echo "$BADGING" | grep -E "^package:" | cut -c1-160
+          if echo "$BADGING" | grep -q "application-debuggable"; then
+            echo "debuggable: はい"
+            if [ -n "$VERSION" ]; then echo "::error::リリース用APKがデバッグ可能になっています"; exit 1; fi
+          else
+            echo "debuggable: いいえ"
+          fi
+          sha256sum "$NAME"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: rokuga-bin-apk
-          path: ${{ steps.apk.outputs.name }}
-      - name: Publish release
-        if: steps.ver.outputs.version != ''
+          path: |
+            ${{ steps.apk.outputs.name }}
+            pc_receiver/diga_pc_receiver.pyw
+
+  release:
+    name: Publish release
+    needs: [ tests, build ]
+    if: needs.build.outputs.version != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rokuga-bin-apk
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.ver.outputs.version }}
-          APK: ${{ steps.apk.outputs.name }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          APK: ${{ needs.build.outputs.apk }}
         run: |
-          RECEIVER=pc_receiver/diga_pc_receiver.pyw
+          RECEIVER=$(find . -name diga_pc_receiver.pyw | head -1)
+          ls -la "$APK" "$RECEIVER"
           if gh release view "v$VERSION" > /dev/null 2>&1; then
             gh release upload "v$VERSION" "$APK" "$RECEIVER" --clobber
           else

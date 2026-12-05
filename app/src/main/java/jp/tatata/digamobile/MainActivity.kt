@@ -2,6 +2,7 @@ package jp.tatata.digamobile
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -43,6 +44,7 @@ object TransferState {
     val cancelRequested = AtomicBoolean(false)
     val worker = Executors.newSingleThreadExecutor()      // 取得・送信(長時間)用
     val quick = Executors.newSingleThreadExecutor()       // 一覧取得など短い処理用
+    val io = Executors.newSingleThreadExecutor()          // 更新のダウンロードやファイル書き出し用(一覧取得を待たせない)
     val main = Handler(Looper.getMainLooper())
     val queue = ArrayList<JSONObject>()
     var label = "受信"
@@ -545,7 +547,7 @@ class MainActivity : Activity() {
         setAction(start)
     }
 
-    private fun startQueueSave() {
+    private fun startQueueSave(spaceChecked: Boolean = false) {
         if (TransferState.active.get()) return
         val items = TransferState.queue.filter { it.optString("state", "wait") in listOf("wait", "fail") }
         if (items.isEmpty()) { setStatus("取得するものがありません"); return }
@@ -558,6 +560,24 @@ class MainActivity : Activity() {
         val pcDelete = deleteAfterSend
         val sidecar = writeSidecar
         if (mode != 0 && (pcHost.isBlank() || pcToken.isBlank())) { setStatus("先に「設定」で自宅PCのアドレスと合言葉を入力してください"); return }
+        if (!spaceChecked && mode != 2) {
+            // スマホに置く方式では、始める前に空き容量を見ておく(申告サイズは目安なので余裕を足す)
+            val sizes = items.map { it.optLong("size") }.filter { it > 0 }
+            val need = if (mode == 1 && pcDelete) (sizes.maxOrNull() ?: 0L) else sizes.sum()
+            val withMargin = need + need / 10 + 200L * 1024 * 1024
+            val free = recordingsDir.usableSpace
+            if (need > 0 && withMargin > free) {
+                AlertDialog.Builder(this)
+                    .setTitle("スマホの空き容量が足りない可能性があります")
+                    .setMessage("必要な目安: 約${formatSize(withMargin)}（余裕を含む）\nスマホの空き: ${formatSize(free)}\n\n" +
+                        (if (mode == 1 && pcDelete) "1本ごとに自宅PCへ送って削除する設定なので、いちばん大きい1本ぶんで計算しています。" else "保存リスト全体の合計で計算しています。") +
+                        "\n足りなくなった録画は、取得の前に止まります。")
+                    .setPositiveButton("それでも始める") { _, _ -> startQueueSave(true) }
+                    .setNegativeButton("やめる", null)
+                    .show()
+                return
+            }
+        }
         val app = applicationContext
         val dataPath = dataDir.absolutePath
         val outDir = recordingsDir
@@ -644,11 +664,19 @@ class MainActivity : Activity() {
         val busy = TransferState.active.get()
         resultCard()
         heading("スマホにある録画（${savedRows.length()} 件）")
-        if (savedRows.length() == 0) note("スマホの中に録画はありません。")
+        val rows = (0 until savedRows.length()).map { savedRows.getJSONObject(it) }
+        note("合計 ${if (rows.isEmpty()) "0 MB" else formatSize(rows.sumOf { it.optLong("size") })} ／ スマホの空き ${formatSize(recordingsDir.usableSpace)}")
+        if (rows.isEmpty()) note("スマホの中に録画はありません。")
         else {
-            val all = primaryButton("すべて自宅PCへ送る") { sendToPc((0 until savedRows.length()).map { savedRows.getJSONObject(it) }) }
+            val all = primaryButton("すべて自宅PCへ送る") { sendToPc(rows) }
             setEnabledLook(all, !busy)
             addBlock(all, 8)
+            val sentOnes = rows.filter { it.optBoolean("pc_sent") }
+            if (sentOnes.isNotEmpty()) {
+                val clean = secondaryButton("送信済みの ${sentOnes.size} 件をスマホから削除") { confirmDelete(sentOnes) }
+                setEnabledLook(clean, !busy)
+                addBlock(clean, 8)
+            }
         }
         for (i in 0 until savedRows.length()) {
             val item = savedRows.getJSONObject(i)
@@ -663,6 +691,10 @@ class MainActivity : Activity() {
                 setEnabledLook(send, !busy)
                 addView(buttonRow(send, secondaryButton("端末へ書き出す") { exportFile(File(item.optString("path")), "video/mp2t", item.optString("name")) }),
                     LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+                if (!busy) addView(TextView(this@MainActivity).apply {
+                    text = "スマホから削除"; textSize = 12f; setTextColor(cBad); setPadding(0, dp(10), dp(12), dp(2))
+                    setOnClickListener { confirmDelete(listOf(item)) }
+                })
             }, 8)
         }
         heading("自宅PCへ送った記録（${sentRows.length()} 件）")
@@ -677,6 +709,30 @@ class MainActivity : Activity() {
         }
         addBlock(secondaryButton("一覧をCSVで書き出す（送信済みも含む）") { exportCsv() }, 14)
         if (!busy) setStatus(TransferState.summary ?: "スマホに ${savedRows.length()} 件 / PC送信の記録 ${sentRows.length()} 件")
+    }
+
+    private fun confirmDelete(items: List<JSONObject>) {
+        if (TransferState.active.get() || items.isEmpty()) return
+        val unsent = items.count { !it.optBoolean("pc_sent") }
+        val what = if (items.size == 1) "「${items[0].optString("title")}」" else "${items.size} 件"
+        AlertDialog.Builder(this)
+            .setTitle("スマホから削除しますか？")
+            .setMessage("$what（合計 ${formatSize(items.sumOf { it.optLong("size") })}）をスマホから削除します。元には戻せません。" +
+                (if (unsent > 0) "\n\nこのうち ${unsent} 件は、自宅PCへ送った記録がありません。" else "\n\n自宅PCへ送った記録のある録画です。"))
+            .setPositiveButton("削除する") { _, _ ->
+                val paths = JSONArray(); items.forEach { paths.put(it.optString("path")) }
+                runPython("delete_saved", dataDir.absolutePath, recordingsDir.absolutePath, paths.toString()) { raw ->
+                    val r = JSONObject(raw)
+                    if (!r.optBoolean("ok")) showError(r)
+                    else {
+                        TransferState.summary = null
+                        setStatus("${r.optInt("deleted")} 件をスマホから削除しました（${formatSize(r.optLong("freed"))} 空きました）")
+                    }
+                    if (tab == "saved") showTab("saved")
+                }
+            }
+            .setNegativeButton("やめる", null)
+            .show()
     }
 
     private fun sendToPc(items: List<JSONObject>) {
@@ -872,7 +928,7 @@ class MainActivity : Activity() {
     private fun downloadUpdate(info: JSONObject) {
         if (TransferState.active.get()) { setStatus("取得・送信が終わってから更新してください"); return }
         setStatus("更新をダウンロードしています…")
-        TransferState.quick.execute {
+        TransferState.io.execute {
             try {
                 val target = File(cacheDir, "update.apk")
                 val conn = URL(info.optString("url")).openConnection() as HttpURLConnection
@@ -938,18 +994,28 @@ class MainActivity : Activity() {
         val uri = data.data!!
         if (requestCode == OPEN_CREDENTIALS) {
             try {
-                val text = contentResolver.openInputStream(uri)!!.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                require(text.contains("PYDTCPIP_CERTIFICATE=") && text.contains("PYDTCPIP_PRIVATE_KEY=")) { "credentials.envに必要な2項目がありません" }
-                val target = File(dataDir, "pydtcpip/credentials.env"); target.parentFile?.mkdirs(); target.writeText(text, Charsets.UTF_8)
-                target.setReadable(false, false); target.setReadable(true, true); target.setWritable(false, false); target.setWritable(true, true)
-                setStatus("鍵を読み込みました。")
-            } catch (t: Throwable) { setStatus("鍵の読み込み失敗: ${t.message}") }
-            if (tab == "settings") showTab("settings")
+                // 間違って大きなファイルを選んでも読み込みすぎないよう、上限つきで読む
+                val buffer = ByteArray(64 * 1024 + 1); var n = 0
+                contentResolver.openInputStream(uri)!!.use { input ->
+                    while (n < buffer.size) { val r = input.read(buffer, n, buffer.size - n); if (r < 0) break; n += r }
+                }
+                if (n > 64 * 1024) { setStatus("ファイルが大きすぎます。credentials.env を選んでください。今の鍵はそのままです。"); return }
+                val text = String(buffer, 0, n, Charsets.UTF_8)
+                setStatus("鍵を確認しています…")
+                // 形式と、証明書と秘密鍵が対になっているかを確かめてから入れ替える。だめなら今の鍵は残る
+                runPython("import_credentials", dataDir.absolutePath, text) { raw ->
+                    val r = JSONObject(raw)
+                    if (r.optBoolean("ok")) setStatus("鍵を読み込みました。")
+                    else setStatus((r.optJSONObject("error")?.optString("message") ?: "鍵を読み込めませんでした") +
+                        (if (r.optBoolean("kept_existing")) "。今までの鍵はそのまま残っています。" else "。"))
+                    if (tab == "settings") showTab("settings")
+                }
+            } catch (t: Throwable) { setStatus("鍵のファイルを開けませんでした（${t.javaClass.simpleName}）") }
         } else if (requestCode == CREATE_EXPORT) {
             val file = pendingExport ?: return
             pendingExport = null
             setStatus("書き出しています…")
-            TransferState.quick.execute {
+            TransferState.io.execute {
                 val message = try {
                     contentResolver.openOutputStream(uri, "w")!!.use { out -> file.inputStream().use { it.copyTo(out) } }
                     "書き出しました: ${file.name}"

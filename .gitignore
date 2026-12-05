@@ -8,3 +8,5 @@ credentials.env
 *.p12
 *.jks
 *.keystore
+pc_receiver/diga_pc_receiver.json.bak
+pc_receiver/diga_pc_receiver.json.tmp
