@@ -30,6 +30,7 @@ from pydtcpip.store import DeviceStore
 _LOG = logging.getLogger("diga_mobile")
 _CANCEL_NAME = "cancel.request"
 _PROGRESS_NAME = "transfer_progress.json"
+_HISTORY_NAME = "history.jsonl"
 
 
 def _paths(data_dir: str) -> tuple[Path, Path]:
@@ -42,6 +43,42 @@ def _paths(data_dir: str) -> tuple[Path, Path]:
         _LOG.addHandler(handler)
         _LOG.setLevel(logging.INFO)
     return root, log_path
+
+
+def _history_add(root: Path, **record: Any) -> None:
+    """取得・送信が終わった録画を1行ずつ記録する(スマホから消した録画もCSVに出せるようにするため)."""
+    record["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(root / _HISTORY_NAME, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    except OSError:
+        _LOG.exception("stage=history write failed")
+
+
+def _history_load(root: Path) -> dict[str, dict[str, Any]]:
+    """記録をファイル名ごとにまとめる."""
+    merged: dict[str, dict[str, Any]] = {}
+    try:
+        lines = (root / _HISTORY_NAME).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return merged
+    for line in lines:
+        try:
+            record = json.loads(line)
+            name = record["name"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        entry = merged.setdefault(name, {"name": name, "title": "", "date": "", "channel": "", "duration": "",
+                                         "size": 0, "recording_id": "", "fetched_at": "", "pc_sent": False, "pc_time": ""})
+        for key in ("title", "date", "channel", "duration", "size", "recording_id"):
+            if record.get(key):
+                entry[key] = record[key]
+        if record.get("event") == "fetch" and not entry["fetched_at"]:
+            entry["fetched_at"] = record.get("time", "")
+        if record.get("pc"):
+            entry["pc_sent"] = True
+            entry["pc_time"] = record.get("time", "")
+    return merged
 
 
 def _result(ok: bool, **kwargs: Any) -> str:
@@ -435,6 +472,9 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
                 pc["deleted"] = True
         _LOG.info("stage=save complete bytes=%d resource=%d fallback=%s pc=%s", written, resource_index, fallback,
                   json.dumps(pc, ensure_ascii=False) if pc is not None else "none")
+        _history_add(root, event="fetch", name=destination.name, title=recording.title, date=recording.date,
+                     channel=recording.channel_name, duration=recording.duration, size=written,
+                     recording_id=recording.id, pc=bool(pc is not None and pc["sent"]))
         final = {"written": written, "total": written, "done": True}
         (root / _PROGRESS_NAME).write_text(json.dumps(final), encoding="utf-8")
         return _result(True, path="" if direct else str(destination), written=written, resource_index=resource_index,
@@ -479,6 +519,7 @@ def scan_saved(data_dir: str, recordings_dir: str) -> str:
     root, _ = _paths(data_dir)
     folder = Path(recordings_dir)
     rows = []
+    history = _history_load(root)
     for path in sorted(folder.rglob("*.ts"), key=lambda p: (p.parent.as_posix(), p.name)):
         side = Path(str(path) + ".diga.json")
         metadata = {}
@@ -494,28 +535,45 @@ def scan_saved(data_dir: str, recordings_dir: str) -> str:
                      "date": date, "duration": metadata.get("duration", ""),
                      "channel": metadata.get("channel", ""), "size": stat.st_size,
                      "modified": stat.st_mtime, "recording_id": metadata.get("recording_id", ""),
-                     "verification": metadata.get("verification", [])})
+                     "verification": metadata.get("verification", []),
+                     "pc_sent": bool(history.get(path.name, {}).get("pc_sent")),
+                     "pc_time": history.get(path.name, {}).get("pc_time", "")})
     rows.sort(key=lambda r: (str(r.get("date") or ""), str(r.get("title") or "")))
-    _LOG.info("stage=scan complete count=%d", len(rows))
-    return _result(True, rows=rows)
+    on_phone = {row["name"] for row in rows}
+    sent_rows = [entry for name, entry in history.items() if entry["pc_sent"] and name not in on_phone]
+    sent_rows.sort(key=lambda r: str(r.get("pc_time") or ""), reverse=True)
+    _LOG.info("stage=scan complete count=%d sent_only=%d", len(rows), len(sent_rows))
+    return _result(True, rows=rows, sent_rows=sent_rows)
 
 
 def export_csv(data_dir: str, recordings_dir: str, csv_path: str) -> str:
+    """スマホにある録画と、自宅PCへ送った録画(スマホから消したものを含む)を1つのCSVに出す."""
     response = json.loads(scan_saved(data_dir, recordings_dir))
     if not response.get("ok"):
         return _result(False, error=response.get("error"))
-    rows = response["rows"]
+    root, _ = _paths(data_dir)
+    history = _history_load(root)
     try:
+        lines = []
+        for row in response["rows"]:
+            past = history.get(row.get("name", ""), {})
+            lines.append({**row, "on_phone": True, "fetched_at": past.get("fetched_at", "")})
+        for row in response["sent_rows"]:
+            lines.append({**row, "on_phone": False, "path": ""})
+        lines.sort(key=lambda r: (str(r.get("date") or ""), str(r.get("title") or "")))
         with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["タイトル", "放送日", "チャンネル", "サイズ (GB)", "サイズ (バイト)", "ファイル名", "パス", "録画ID"])
-            for row in rows:
+            writer.writerow(["タイトル", "放送日", "チャンネル", "サイズ (GB)", "サイズ (バイト)", "ファイル名",
+                             "スマホにある", "自宅PCへ送信済み", "PC送信日時", "取得日時", "パス", "録画ID"])
+            for row in lines:
                 size = row.get("size") or 0
                 writer.writerow([row.get("title", ""), row.get("date", ""), row.get("channel", ""),
-                                 f"{size / (1024 ** 3):.2f}", size, row.get("name", ""), row.get("path", ""),
-                                 row.get("recording_id", "")])
-        _LOG.info("stage=csv export count=%d", len(rows))
-        return _result(True, path=csv_path, count=len(rows))
+                                 f"{size / (1024 ** 3):.2f}", size, row.get("name", ""),
+                                 "はい" if row.get("on_phone") else "いいえ",
+                                 "はい" if row.get("pc_sent") else "いいえ", row.get("pc_time", ""),
+                                 row.get("fetched_at", ""), row.get("path", ""), row.get("recording_id", "")])
+        _LOG.info("stage=csv export count=%d", len(lines))
+        return _result(True, path=csv_path, count=len(lines))
     except Exception as ex:
         _LOG.exception("stage=csv failed")
         return _result(False, error=_safe_error(ex))
@@ -955,6 +1013,16 @@ def pc_send(data_dir: str, host: str, port: str, token: str, file_path: str) -> 
             outcomes.append(_pc_send_one(link, root, f, base, grand_total))
             base += f.stat().st_size
         (root / _PROGRESS_NAME).write_text(json.dumps({"written": grand_total, "total": grand_total, "done": True}), encoding="utf-8")
+        meta: dict[str, Any] = {}
+        if sidecar.is_file():
+            try:
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+        _history_add(root, event="send", name=source.name, title=meta.get("program_name") or meta.get("title") or source.stem,
+                     date=meta.get("broadcast_date") or meta.get("date") or "", channel=meta.get("channel", ""),
+                     duration=meta.get("duration", ""), size=source.stat().st_size,
+                     recording_id=meta.get("recording_id", ""), pc=True)
         _LOG.info("stage=pc_send complete name=%s bytes=%d outcome=%s", source.name, grand_total, outcomes[0])
         return _result(True, name=source.name, bytes=grand_total, already=outcomes[0] == "already")
     except _PcCancelled as ex:
