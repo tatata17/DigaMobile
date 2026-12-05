@@ -209,6 +209,47 @@ r = json.loads(api.delete_saved(str(DATA), str(PHONE), json.dumps([str(victim), 
 check2("delete: removes recording and its sidecar only", r["ok"] and r["deleted"] == 1 and r["freed"] == size and not victim.exists() and not (PHONE / "tee.ts.diga.json").exists(), r)
 check2("delete: files outside the recordings folder are untouched", outside.read_bytes() == b"keep" and len(r["skipped"]) == 4, r)
 scan = json.loads(api.scan_saved(str(DATA), str(PHONE))); check2("delete: sent recording moves to the sent-only list", "tee.ts" in {x["name"] for x in scan["sent_rows"]} and "tee.ts" not in {x["name"] for x in scan["rows"]})
+
+# ---- 選んだ保存先フォルダへの直接保存(画面側の役を、ここでは普通のファイル操作でまねる)
+SAF = WORK / "usb_hdd"; SAF.mkdir()
+def closed(fd):
+    try: os.fstat(fd); return False
+    except OSError: return True
+def fetch_fd(name, mode, mb, delete=False, **kw):
+    part = SAF / (name + ".part"); part.write_bytes(b"")
+    wfd = os.open(part, os.O_WRONLY); rfd = os.open(part, os.O_RDONLY)
+    FAKE.update(size=mb * 1024 * 1024 + 4321, rate=kw.get("rate", 0.0), fail_at=kw.get("fail_at"), short=False, sha="", max_buffered=0)
+    r = json.loads(api.save(str(DATA), "http://x", "rec1", name, True, mode, "127.0.0.1", str(PORT), TOKEN, delete, wfd, rfd))
+    if r["ok"]: os.rename(part, SAF / name)          # 画面側: 確定時に名前を変える
+    else: part.unlink()                               # 画面側: 失敗したら消す
+    return r, wfd, rfd
+r, wfd, rfd = fetch_fd("fd_plain.ts", "", 6)
+check2("folder save: ok, content identical", r["ok"] and r["path"] == "" and r["name"] == "fd_plain.ts" and sha(SAF / "fd_plain.ts") == FAKE["sha"], r)
+check2("folder save: sidecar text returned for the screen side to write", json.loads(r["sidecar_text"])["title"] == "テスト番組" and not list((DATA / "pc_tmp").glob("*")))
+check2("folder save: descriptors closed, nothing written to the app folder", closed(wfd) and closed(rfd) and not list(PHONE.glob("*fd_plain*")))
+check2("folder save: TS check ran on the read-back", isinstance(r["verification"], list) and len(r["verification"]) >= 1, r["verification"])
+start()
+r, wfd, rfd = fetch_fd("fd_tee.ts", "tee", 14, delete=True, rate=30e6)
+check2("folder save + send: PC copy identical, file kept for the screen side to delete", r["ok"] and r["pc"]["sent"] and not r["pc"]["deleted"] and sha(SAF / "fd_tee.ts") == FAKE["sha"] == sha(DEST / "fd_tee.ts") and (DEST / "fd_tee.ts.diga.json").is_file(), r)
+check2("folder save + send: descriptors closed", closed(wfd) and closed(rfd))
+r, wfd, rfd = fetch_fd("fd_fail.ts", "tee", 8, rate=20e6, fail_at=3 * 1024 * 1024)
+check2("folder save: recorder failure -> error, descriptors closed, PC partial removed", not r["ok"] and closed(wfd) and closed(rfd) and not list(DEST.glob("*fd_fail*")), (r, list(DEST.glob("*fd_fail*"))))
+# あとから送る(記述子から読む)
+fd = os.open(SAF / "fd_plain.ts", os.O_RDONLY)
+r = json.loads(api.pc_send(str(DATA), "127.0.0.1", str(PORT), TOKEN, "", fd, "fd_plain.ts", '{"title":"あとから"}'))
+check2("send from folder by descriptor", r["ok"] and sha(DEST / "fd_plain.ts") == sha(SAF / "fd_plain.ts") and (DEST / "fd_plain.ts.diga.json").read_text(encoding="utf-8") == '{"title":"あとから"}' and closed(fd), r)
+stop()
+# 一覧: 画面側が渡すフォルダの中身と、記録を突き合わせる
+listing = [{"name": "fd_plain.ts", "size": (SAF / "fd_plain.ts").stat().st_size, "modified": 1, "uri": "content://x/1"},
+           {"name": "fd_plain.ts.diga.json", "size": 10, "uri": "content://x/2"},
+           {"name": "old_from_other_install.ts", "size": 5, "uri": "content://x/3", "sidecar": '{"title":"昔の録画","date":"2020-01-01"}'}]
+scan = json.loads(api.scan_saved(str(DATA), str(PHONE), json.dumps(listing))); by_name = {x["name"]: x for x in scan["rows"]}
+check2("list: folder items appear with uri, history fills in details", by_name["fd_plain.ts"]["uri"] == "content://x/1" and by_name["fd_plain.ts"]["title"] == "あとから" and by_name["fd_plain.ts"]["date"] == "2026-12-05" and by_name["fd_plain.ts"]["pc_sent"] and "fd_plain.ts.diga.json" not in by_name, by_name.get("fd_plain.ts"))
+check2("list: unknown file uses its own programme info", by_name["old_from_other_install.ts"]["title"] == "昔の録画" and by_name["old_from_other_install.ts"]["date"] == "2020-01-01")
+check2("list: names known to history", "fd_plain.ts" in json.loads(api.history_names(str(DATA))) and "old_from_other_install.ts" not in json.loads(api.history_names(str(DATA))))
+check2("list: recording deleted from the folder after sending shows as sent-only", "fd_tee.ts" in {x["name"] for x in scan["sent_rows"]})
+api.export_csv(str(DATA), str(PHONE), str(WORK / "out3.csv"), json.dumps(listing)); crow = [x for x in _csv.DictReader(open(WORK / "out3.csv", encoding="utf-8-sig")) if x["ファイル名"] == "fd_plain.ts"][0]
+check2("csv: folder items included", crow["スマホにある"] == "はい" and crow["パス"] == "保存先フォルダ", crow)
 print("HISTORY PASS" if ok2 else "HISTORY FAILED")
 shutil.rmtree(WORK, ignore_errors=True)
 sys.exit(0 if (ok and ok2) else 1)

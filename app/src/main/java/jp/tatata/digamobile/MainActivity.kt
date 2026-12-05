@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.Context
+import android.content.ContentResolver
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
@@ -20,6 +21,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -38,6 +40,65 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 選んだ保存先フォルダ(本体のフォルダ・SDカード・外付けHDDなど)の中のファイル操作。
+ * こうした場所はパスでは開けないので、Android標準の仕組み(フォルダ選択で得た許可)を通して扱う。
+ */
+object Saf {
+    private const val PLAIN = "application/octet-stream"   // この種類で作ると、指定した名前がそのまま使われる
+
+    private fun rootDoc(tree: Uri): Uri = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+
+    fun label(tree: Uri): String = try {
+        val id = DocumentsContract.getTreeDocumentId(tree)
+        val volume = id.substringBefore(':'); val path = id.substringAfter(':', "")
+        (if (volume == "primary") "本体" else "外部ストレージ（$volume）") + " / " + path.ifBlank { "いちばん上" }
+    } catch (_: Throwable) { tree.toString() }
+
+    fun create(resolver: ContentResolver, tree: Uri, name: String): Uri =
+        DocumentsContract.createDocument(resolver, rootDoc(tree), PLAIN, name) ?: throw IllegalStateException("保存先フォルダにファイルを作れません")
+
+    /** ファイルを開いて、Python側へ渡せる番号(ファイル記述子)を返す。閉じるのは受け取った側。 */
+    fun fd(resolver: ContentResolver, uri: Uri, mode: String): Int =
+        resolver.openFileDescriptor(uri, mode)?.detachFd() ?: throw IllegalStateException("保存先のファイルを開けません")
+
+    fun rename(resolver: ContentResolver, uri: Uri, name: String): Uri = DocumentsContract.renameDocument(resolver, uri, name) ?: uri
+
+    fun delete(resolver: ContentResolver, uri: Uri): Boolean = try { DocumentsContract.deleteDocument(resolver, uri) } catch (_: Throwable) { false }
+
+    fun writeText(resolver: ContentResolver, tree: Uri, name: String, text: String): Uri {
+        val uri = create(resolver, tree, name)
+        resolver.openOutputStream(uri, "w")!!.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+        return uri
+    }
+
+    fun readText(resolver: ContentResolver, uri: Uri): String = try {
+        val buffer = ByteArray(256 * 1024); var n = 0
+        resolver.openInputStream(uri)!!.use { input ->
+            while (n < buffer.size) { val r = input.read(buffer, n, buffer.size - n); if (r < 0) break; n += r }
+        }
+        String(buffer, 0, n, Charsets.UTF_8)
+    } catch (_: Throwable) { "" }
+
+    /** フォルダ直下のファイル一覧。項目は name / size / modified / uri。 */
+    fun list(resolver: ContentResolver, tree: Uri): List<JSONObject> {
+        val result = ArrayList<JSONObject>()
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED, DocumentsContract.Document.COLUMN_MIME_TYPE)
+        val cursor = resolver.query(children, columns, null, null, null) ?: throw IllegalStateException("保存先フォルダを読めません")
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                if (c.getString(4) == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                result.add(JSONObject().put("name", c.getString(1) ?: "").put("size", if (c.isNull(2)) 0L else c.getLong(2))
+                    .put("modified", if (c.isNull(3)) 0L else c.getLong(3))
+                    .put("uri", DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0)).toString()))
+            }
+        }
+        return result
+    }
+}
 
 /**
  * 取得・送信の進行状態。画面(Activity)が作り直されても失われないよう、アプリ全体で1つだけ持つ。
@@ -173,6 +234,10 @@ class MainActivity : Activity() {
     private var updateMessage = ""
     private val updateApi = "https://api.github.com/repos/tatata17/Rokuga-Bin/releases/latest"
     private val installAction = "jp.tatata.digamobile.INSTALL_STATUS"
+    private val safDocs = HashMap<String, String>()     // 保存先フォルダの「ファイル名 → 場所」(最後に一覧を読んだ時点)
+    private var lastListing = ""
+    private var treeProblem = ""
+    private val OPEN_TREE = 503
     private val CREATE_EXPORT = 501
     private val OPEN_CREDENTIALS = 502
 
@@ -235,6 +300,8 @@ class MainActivity : Activity() {
     }
 
     private fun prefs() = getSharedPreferences("pc_send", MODE_PRIVATE)
+    /** 設定で選んだ保存先フォルダ。選んでいなければ null(アプリ内に保存)。 */
+    private fun treeUri(): Uri? = prefs().getString("tree_uri", null)?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
     private fun hasCredentials() = File(dataDir, "pydtcpip/credentials.env").isFile
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
     private fun formatSize(bytes: Long) = TransferState.formatSize(bytes)
@@ -711,6 +778,8 @@ class MainActivity : Activity() {
         resultCard()
         heading("保存リスト")
         note("取得方法: ${saveModeTitles[saveMode]}" + (if (saveMode == 1 && deleteAfterSend) "（確認後スマホから削除）" else "") + " ／「設定」で変更できます")
+        val tree = treeUri()
+        if (saveMode != 2) note(if (tree != null) "保存先: ${Saf.label(tree)}" else "保存先: アプリ内（アプリをアンインストールすると録画も消えます。「設定」で保存先フォルダを選べます）")
         if (queue.isEmpty()) note("まだ何も入っていません。「レコーダー」で録画を選んで追加してください。")
         queue.forEachIndexed { i, item ->
             val state = item.optString("state", "wait")
@@ -760,7 +829,9 @@ class MainActivity : Activity() {
         val pcDelete = deleteAfterSend
         val sidecar = writeSidecar
         if (mode != 0 && (pcHost.isBlank() || pcToken.isBlank())) { setStatus("先に「設定」で自宅PCのアドレスと合言葉を入力してください"); return }
-        if (!spaceChecked && mode != 2) {
+        val tree = if (mode != 2) treeUri() else null
+        val resolver = applicationContext.contentResolver
+        if (!spaceChecked && mode != 2 && tree == null) {
             // スマホに置く方式では、始める前に空き容量を見ておく(申告サイズは目安なので余裕を足す)
             val sizes = items.map { it.optLong("size") }.filter { it > 0 }
             val need = if (mode == 1 && pcDelete) (sizes.maxOrNull() ?: 0L) else sizes.sum()
@@ -801,26 +872,56 @@ class MainActivity : Activity() {
                 }
                 var state = "fail"
                 var message = ""
+                var partDoc: Uri? = null          // 選んだ保存先フォルダに作った、書きかけのファイル
+                var removedHere = false
+                val place = if (tree != null) "保存先フォルダ" else "スマホ"
                 try {
-                    val raw = py.getModule("android_api").callAttr("save", dataPath, item.optString("location"), item.optString("id"),
-                        dest.absolutePath, sidecar, pcMode, pcHost, pcPort, pcToken, pcDelete).toString()
+                    val raw: String
+                    if (tree != null) {
+                        val created = try { Saf.create(resolver, tree, dest.name + ".part") }
+                            catch (t: Throwable) { throw IllegalStateException("保存先フォルダに書き込めません。外付けHDDなどが接続されているか、「設定」の保存先を確認してください") }
+                        partDoc = created
+                        val writeFd = Saf.fd(resolver, created, "w")
+                        val readFd = try { Saf.fd(resolver, created, "r") } catch (_: Throwable) { -1 }
+                        raw = py.getModule("android_api").callAttr("save", dataPath, item.optString("location"), item.optString("id"),
+                            dest.name, sidecar, pcMode, pcHost, pcPort, pcToken, pcDelete, writeFd, readFd).toString()
+                    } else {
+                        raw = py.getModule("android_api").callAttr("save", dataPath, item.optString("location"), item.optString("id"),
+                            dest.absolutePath, sidecar, pcMode, pcHost, pcPort, pcToken, pcDelete).toString()
+                    }
                     val r = JSONObject(raw)
+                    if (tree != null && partDoc != null) {
+                        if (r.optBoolean("ok")) {
+                            // 書き終わったので名前を確定し、番組情報も同じフォルダに置く
+                            val finalDoc = Saf.rename(resolver, partDoc, dest.name); partDoc = null
+                            val info = r.optString("sidecar_text")
+                            val infoDoc = if (info.isNotEmpty()) try { Saf.writeText(resolver, tree, dest.name + ".diga.json", info) } catch (_: Throwable) { null } else null
+                            val sentOk = r.optJSONObject("pc")?.optBoolean("sent") == true
+                            if (mode == 1 && pcDelete && sentOk) {
+                                removedHere = Saf.delete(resolver, finalDoc)
+                                if (infoDoc != null) Saf.delete(resolver, infoDoc)
+                            }
+                        } else { Saf.delete(resolver, partDoc); partDoc = null }
+                    }
                     if (r.optBoolean("ok")) {
                         val pc = r.optJSONObject("pc")
-                        if (pc == null) { state = "done"; message = "スマホに保存しました" }
-                        else if (!pc.optBoolean("sent")) { state = "note"; message = "スマホには保存しましたが、自宅PCへは送れていません（${pc.optString("message")}）。「保存済み」から送り直せます" }
+                        if (pc == null) { state = "done"; message = "${place}に保存しました" }
+                        else if (!pc.optBoolean("sent")) { state = "note"; message = "${place}には保存しましたが、自宅PCへは送れていません（${pc.optString("message")}）。「保存済み」から送り直せます" }
                         else {
                             state = "done"
                             message = when {
                                 mode == 2 -> "自宅PCに保存しました（スマホには保存していません）"
-                                pc.optBoolean("deleted") -> "自宅PCに保存し、スマホからは削除しました"
-                                else -> "自宅PCとスマホに保存しました"
+                                pc.optBoolean("deleted") || removedHere -> "自宅PCに保存し、${place}からは削除しました"
+                                else -> "自宅PCと${place}に保存しました"
                             } + (if (pc.optString("message").isNotEmpty()) "／${pc.optString("message")}" else "")
                         }
                     } else {
                         message = r.optJSONObject("error")?.optString("message") ?: "原因不明のエラー"
                     }
-                } catch (t: Throwable) { message = t.message ?: t.javaClass.simpleName }
+                } catch (t: Throwable) {
+                    message = t.message ?: t.javaClass.simpleName
+                    partDoc?.let { Saf.delete(resolver, it) }     // 書きかけを残さない
+                }
                 if (TransferState.cancelRequested.get() && state == "fail") { state = "wait"; message = "中断しました"; stopped = true }
                 when (state) { "done" -> success++; "note" -> notes++; "fail" -> failed++ }
                 val finalState = state; val finalMessage = message
@@ -847,20 +948,56 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- 保存済み
 
+    /** 保存先フォルダの中身を調べ、Python側へ渡す形にまとめる(時間がかかるので裏のスレッドで呼ぶ)。 */
+    private fun buildListing(tree: Uri?): Triple<String, HashMap<String, String>, String> {
+        val docs = HashMap<String, String>()
+        if (tree == null) return Triple("", docs, "")
+        return try {
+            val resolver = applicationContext.contentResolver
+            val files = Saf.list(resolver, tree)
+            files.forEach { docs[it.optString("name")] = it.optString("uri") }
+            // 記録に番組情報が無い録画だけ、番組情報ファイルを読んで補う(別の端末や入れ直す前に取得したもの)
+            val known = HashSet<String>()
+            val names = JSONArray(python.getModule("android_api").callAttr("history_names", dataDir.absolutePath).toString())
+            for (i in 0 until names.length()) known.add(names.getString(i))
+            var reads = 0
+            for (f in files) {
+                val name = f.optString("name")
+                if (!name.endsWith(".ts", true) || name in known || reads >= 200) continue
+                val info = docs["$name.diga.json"] ?: continue
+                f.put("sidecar", Saf.readText(resolver, Uri.parse(info))); reads++
+            }
+            Triple(JSONArray(files).toString(), docs, "")
+        } catch (t: Throwable) {
+            Triple("", docs, "保存先フォルダを読めません。外付けHDDなどが接続されているか確認してください。")
+        }
+    }
+
     private fun loadSaved() {
         // 前に読み込んだ一覧があればすぐ出し、裏で読み直して変わっていたら描き直す
         if (savedLoaded) renderSaved() else { heading("保存済み"); note("読み込んでいます…") }
-        runPython("scan_saved", dataDir.absolutePath, recordingsDir.absolutePath) { raw ->
-            val r = JSONObject(raw)
-            if (!r.optBoolean("ok")) { if (tab == "saved") showError(r); return@runPython }
-            val rows = r.optJSONArray("rows") ?: JSONArray()
-            val sent = r.optJSONArray("sent_rows") ?: JSONArray()
-            val changed = !savedLoaded || rows.toString() != savedRows.toString() || sent.toString() != sentRows.toString()
-            savedRows = rows; sentRows = sent; savedLoaded = true
-            if (changed) {
-                content = pages.getValue("saved"); renderingKey = "saved"
-                renderSaved()
-                content = pages.getValue(tab); renderingKey = tab
+        val tree = treeUri()
+        TransferState.quick.execute {
+            try {
+                val (listing, docs, problem) = buildListing(tree)
+                val raw = python.getModule("android_api").callAttr("scan_saved", dataDir.absolutePath, recordingsDir.absolutePath, listing).toString()
+                main.post {
+                    if (TransferState.current !== this) return@post
+                    val r = JSONObject(raw)
+                    if (!r.optBoolean("ok")) { if (tab == "saved") showError(r); return@post }
+                    val rows = r.optJSONArray("rows") ?: JSONArray()
+                    val sent = r.optJSONArray("sent_rows") ?: JSONArray()
+                    val changed = !savedLoaded || problem != treeProblem || rows.toString() != savedRows.toString() || sent.toString() != sentRows.toString()
+                    savedRows = rows; sentRows = sent; savedLoaded = true
+                    safDocs.clear(); safDocs.putAll(docs); lastListing = listing; treeProblem = problem
+                    if (changed) {
+                        content = pages.getValue("saved"); renderingKey = "saved"
+                        renderSaved()
+                        content = pages.getValue(tab); renderingKey = tab
+                    }
+                }
+            } catch (t: Throwable) {
+                main.post { setStatus("エラー: ${t.message ?: t.javaClass.simpleName}") }
             }
         }
     }
@@ -869,17 +1006,20 @@ class MainActivity : Activity() {
         content.removeAllViews()
         val busy = TransferState.active.get()
         resultCard()
-        heading("スマホにある録画（${savedRows.length()} 件）")
+        val tree = treeUri()
+        heading((if (tree != null) "保存してある録画" else "スマホにある録画") + "（${savedRows.length()} 件）")
         val rows = (0 until savedRows.length()).map { savedRows.getJSONObject(it) }
-        note("合計 ${if (rows.isEmpty()) "0 MB" else formatSize(rows.sumOf { it.optLong("size") })} ／ スマホの空き ${formatSize(recordingsDir.usableSpace)}")
-        if (rows.isEmpty()) note("スマホの中に録画はありません。")
+        if (tree != null) note("保存先: ${Saf.label(tree)}")
+        if (treeProblem.isNotBlank()) addBlock(label(treeProblem, 13f, cBad), 6)
+        note("合計 ${if (rows.isEmpty()) "0 MB" else formatSize(rows.sumOf { it.optLong("size") })}" + (if (tree == null) " ／ スマホの空き ${formatSize(recordingsDir.usableSpace)}" else ""))
+        if (rows.isEmpty()) note("録画はありません。")
         else {
             val all = primaryButton("すべて自宅PCへ送る") { sendToPc(rows) }
             setEnabledLook(all, !busy)
             addBlock(all, 8)
             val sentOnes = rows.filter { it.optBoolean("pc_sent") }
             if (sentOnes.isNotEmpty()) {
-                val clean = secondaryButton("送信済みの ${sentOnes.size} 件をスマホから削除") { confirmDelete(sentOnes) }
+                val clean = secondaryButton("送信済みの ${sentOnes.size} 件を削除") { confirmDelete(sentOnes) }
                 setEnabledLook(clean, !busy)
                 addBlock(clean, 8)
             }
@@ -895,10 +1035,12 @@ class MainActivity : Activity() {
                 addView(label(item.optString("name"), 11f, cSub))
                 val send = secondaryButton("自宅PCへ送る") { sendToPc(listOf(item)) }
                 setEnabledLook(send, !busy)
-                addView(buttonRow(send, secondaryButton("端末へ書き出す") { exportFile(File(item.optString("path")), "video/mp2t", item.optString("name")) }),
+                // 選んだ保存先フォルダにある録画は、もう見える場所にあるので「書き出す」は出さない
+                val inFolder = item.optString("uri").isNotEmpty()
+                addView(if (inFolder) buttonRow(send) else buttonRow(send, secondaryButton("端末へ書き出す") { exportFile(File(item.optString("path")), "video/mp2t", item.optString("name")) }),
                     LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
                 if (!busy) addView(TextView(this@MainActivity).apply {
-                    text = "スマホから削除"; textSize = 12f; setTextColor(cBad); setPadding(0, dp(10), dp(12), dp(2))
+                    text = if (inFolder) "保存先フォルダから削除" else "スマホから削除"; textSize = 12f; setTextColor(cBad); setPadding(0, dp(10), dp(12), dp(2))
                     setOnClickListener { confirmDelete(listOf(item)) }
                 })
             }, 8)
@@ -922,19 +1064,35 @@ class MainActivity : Activity() {
         val unsent = items.count { !it.optBoolean("pc_sent") }
         val what = if (items.size == 1) "「${items[0].optString("title")}」" else "${items.size} 件"
         AlertDialog.Builder(this)
-            .setTitle("スマホから削除しますか？")
-            .setMessage("$what（合計 ${formatSize(items.sumOf { it.optLong("size") })}）をスマホから削除します。元には戻せません。" +
+            .setTitle("削除しますか？")
+            .setMessage("$what（合計 ${formatSize(items.sumOf { it.optLong("size") })}）を削除します。元には戻せません。" +
                 (if (unsent > 0) "\n\nこのうち ${unsent} 件は、自宅PCへ送った記録がありません。" else "\n\n自宅PCへ送った記録のある録画です。"))
             .setPositiveButton("削除する") { _, _ ->
-                val paths = JSONArray(); items.forEach { paths.put(it.optString("path")) }
-                runPython("delete_saved", dataDir.absolutePath, recordingsDir.absolutePath, paths.toString()) { raw ->
-                    val r = JSONObject(raw)
-                    if (!r.optBoolean("ok")) showError(r)
-                    else {
-                        TransferState.summary = null
-                        setStatus("${r.optInt("deleted")} 件をスマホから削除しました（${formatSize(r.optLong("freed"))} 空きました）")
+                val paths = JSONArray(); items.filter { it.optString("uri").isEmpty() }.forEach { paths.put(it.optString("path")) }
+                val inFolder = items.filter { it.optString("uri").isNotEmpty() }
+                val infoDocs = HashMap(safDocs)
+                val resolver = applicationContext.contentResolver
+                TransferState.quick.execute {
+                    var deleted = 0; var freed = 0L
+                    for (item in inFolder) {
+                        if (Saf.delete(resolver, Uri.parse(item.optString("uri")))) {
+                            deleted++; freed += item.optLong("size")
+                            infoDocs[item.optString("name") + ".diga.json"]?.let { Saf.delete(resolver, Uri.parse(it)) }
+                        }
                     }
-                    if (tab == "saved") showTab("saved")
+                    try {
+                        if (paths.length() > 0) {
+                            val r = JSONObject(python.getModule("android_api").callAttr("delete_saved", dataDir.absolutePath, recordingsDir.absolutePath, paths.toString()).toString())
+                            deleted += r.optInt("deleted"); freed += r.optLong("freed")
+                        }
+                    } catch (_: Throwable) {}
+                    val count = deleted; val bytes = freed
+                    main.post {
+                        TransferState.summary = null
+                        setStatus(if (count == items.size) "${count} 件を削除しました（${formatSize(bytes)} 空きました）"
+                                  else "${items.size} 件のうち ${count} 件を削除しました。残りは削除できませんでした")
+                        if (TransferState.current === this && tab == "saved") showTab("saved")
+                    }
                 }
             }
             .setNegativeButton("やめる", null)
@@ -951,6 +1109,8 @@ class MainActivity : Activity() {
         val app = applicationContext
         val dataPath = dataDir.absolutePath
         val py = python
+        val resolver = applicationContext.contentResolver
+        val infoDocs = HashMap(safDocs)
         TransferState.begin(app, dataDir, "送信", true, "自宅PCへ送信を始めます（${items.size} 件）")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         showProgress(); showTab("saved")
@@ -965,7 +1125,13 @@ class MainActivity : Activity() {
                     TransferState.current?.showProgress()
                 }
                 try {
-                    val raw = py.getModule("android_api").callAttr("pc_send", dataPath, host, port, token, item.optString("path")).toString()
+                    val raw = if (item.optString("uri").isNotEmpty()) {
+                        val name = item.optString("name")
+                        val readFd = try { Saf.fd(resolver, Uri.parse(item.optString("uri")), "r") }
+                            catch (t: Throwable) { throw IllegalStateException("保存先フォルダの録画を開けません。外付けHDDなどが接続されているか確認してください") }
+                        val info = infoDocs["$name.diga.json"]?.let { Saf.readText(resolver, Uri.parse(it)) } ?: ""
+                        py.getModule("android_api").callAttr("pc_send", dataPath, host, port, token, "", readFd, name, info).toString()
+                    } else py.getModule("android_api").callAttr("pc_send", dataPath, host, port, token, item.optString("path")).toString()
                     val r = JSONObject(raw)
                     if (r.optBoolean("ok")) { if (r.optBoolean("already")) already++ else sent++ }
                     else if (r.optBoolean("cancelled")) stopped = true
@@ -989,6 +1155,26 @@ class MainActivity : Activity() {
             addView(label(if (hasCredentials()) "読み込み済みです" else "まだ読み込まれていません", 14f, if (hasCredentials()) cGood else cBad, true))
             addView(label("credentials.env を選びます。鍵はアプリ内だけに保存され、画面やログには出ません。", 12f, cSub).apply { setPadding(0, dp(4), 0, dp(10)) })
             addView(secondaryButton(if (hasCredentials()) "鍵を読み込み直す" else "鍵を読み込む") { openCredentials() })
+        }, 8)
+
+        heading("スマホ側の保存先")
+        val chosen = treeUri()
+        addBlock(card().apply {
+            addView(label(if (chosen != null) Saf.label(chosen) else "アプリ内", 14f, cText, true))
+            addView(label(if (chosen != null) "選んだフォルダへ直接保存します。アプリをアンインストールしても録画は残ります。"
+                          else "アプリをアンインストールすると、録画も一緒に消えます。残したい場合は保存先フォルダを選んでください。本体のフォルダ、SDカード、USBでつないだ外付けHDDを選べます。",
+                12f, if (chosen != null) cSub else cWarn).apply { setPadding(0, dp(4), 0, dp(10)) })
+            addView(secondaryButton(if (chosen != null) "保存先フォルダを変える" else "保存先フォルダを選ぶ") {
+                try {
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), OPEN_TREE)
+                } catch (t: Throwable) { setStatus("フォルダの選択画面を開けません: ${t.message}") }
+            })
+            if (chosen != null) addView(secondaryButton("アプリ内の保存に戻す") {
+                prefs().edit().remove("tree_uri").apply()
+                savedLoaded = false; setStatus("保存先をアプリ内に戻しました。選んでいたフォルダの録画はそのまま残ります。")
+                renderPage("saved"); showTab("settings")
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         }, 8)
 
         heading("取得方法")
@@ -1217,6 +1403,20 @@ class MainActivity : Activity() {
                     if (tab == "settings") showTab("settings")
                 }
             } catch (t: Throwable) { setStatus("鍵のファイルを開けませんでした（${t.javaClass.simpleName}）") }
+        } else if (requestCode == OPEN_TREE) {
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                // 本当に書けるか、小さなファイルを作って消して確かめる
+                val probe = Saf.create(contentResolver, uri, "rokuga-bin-check.tmp")
+                Saf.delete(contentResolver, probe)
+                prefs().edit().putString("tree_uri", uri.toString()).apply()
+                savedLoaded = false
+                setStatus("保存先を「${Saf.label(uri)}」にしました。")
+            } catch (t: Throwable) {
+                setStatus("このフォルダには書き込めませんでした。別のフォルダを選んでください（${t.javaClass.simpleName}）")
+            }
+            renderPage("saved"); renderPage("queue")
+            if (tab == "settings") showTab("settings")
         } else if (requestCode == CREATE_EXPORT) {
             val file = pendingExport ?: return
             pendingExport = null
@@ -1240,7 +1440,7 @@ class MainActivity : Activity() {
     }
 
     private fun exportCsv() {
-        runPython("export_csv", dataDir.absolutePath, recordingsDir.absolutePath, File(cacheDir, "diga_saved.csv").absolutePath) { raw ->
+        runPython("export_csv", dataDir.absolutePath, recordingsDir.absolutePath, File(cacheDir, "diga_saved.csv").absolutePath, lastListing) { raw ->
             val r = JSONObject(raw)
             if (!r.optBoolean("ok")) { showError(r); return@runPython }
             exportFile(File(r.optString("path")), "text/csv", "diga_saved.csv")

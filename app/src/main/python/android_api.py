@@ -229,12 +229,79 @@ def _detect_ts_layout(fh, size):
     return None
 
 
-def _verify_ts(path: Path, expected_seconds: float | None) -> list[str]:
-    size = path.stat().st_size
+class _Readable:
+    """読み出すファイル。パスで開くか、画面側(Kotlin)が開いて渡したファイル記述子から読む。
+
+    記述子は、Androidのフォルダ選択で選んだ保存先(外付けHDDなど)の中のファイル用。
+    そこはパスでは開けないので、開くのは画面側、読むのはこちら、と分担している。
+    """
+
+    def __init__(self, name: str, path: Path | None = None, fd: int = -1):
+        self.name, self.path, self.fd = name, path, fd
+
+    @classmethod
+    def of(cls, source: "Path | _Readable") -> "_Readable":
+        return source if isinstance(source, _Readable) else cls(source.name, path=source)
+
+    def size(self) -> int:
+        return self.path.stat().st_size if self.path is not None else os.fstat(self.fd).st_size
+
+    def open(self):
+        if self.path is not None:
+            return open(self.path, "rb")
+        return os.fdopen(os.dup(self.fd), "rb")  # 複製を開くので、閉じても元の記述子は生きている
+
+
+class _FdSink:
+    """選んだ保存先フォルダの中のファイルへ、渡されたファイル記述子で直接書く。
+
+    ファイルの作成・確定時の名前変更・失敗時の削除は画面側(Kotlin)が行う。
+    """
+
+    def __init__(self, fd: int):
+        self._fh = os.fdopen(fd, "wb", buffering=1024 * 1024)
+
+    async def write(self, chunk: bytes) -> None:
+        await asyncio.to_thread(self._fh.write, chunk)
+
+    def _sync(self) -> None:
+        self._fh.flush()
+        try:
+            os.fsync(self._fh.fileno())
+        except OSError:
+            pass  # 同期に対応していない保存先でも、書き込み自体は済んでいる
+
+    async def persist(self) -> None:
+        await asyncio.to_thread(self._sync)
+
+    def close(self) -> None:
+        try:
+            self._fh.close()
+        except (OSError, ValueError):
+            pass
+
+    async def discard(self) -> None:
+        self.close()
+
+    async def commit(self) -> None:
+        self.close()
+
+
+def _close_fd(fd: int) -> None:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _verify_ts(source: "Path | _Readable", expected_seconds: float | None) -> list[str]:
+    readable = _Readable.of(source)
+    size = readable.size()
     packets = sync_errors = tei_errors = cc_errors = 0
     last_cc = {}
     first_pcr = last_pcr = None
-    with path.open("rb") as fh:
+    with readable.open() as fh:
         layout = _detect_ts_layout(fh, size)
         if layout is None:
             return ["検証: TSの形式を判定できませんでした（検証をスキップしました）"]
@@ -286,14 +353,14 @@ def _verify_ts(path: Path, expected_seconds: float | None) -> list[str]:
     return [f"検証: 欠落なし ({packets} パケット)。長さは判定できませんでした"]
 
 
-async def _stream_save(client: DTCPClient, target, destination: Path, data_dir: Path, uploader=None) -> int:
+async def _stream_save(client: DTCPClient, target, destination: Path, data_dir: Path, uploader=None, sink=None) -> int:
     """録画を受信する。uploader があれば、届いた分から自宅PCへも送る。
 
     uploader.direct が真のときはスマホには保存せず、メモリ経由でPCへ直接送る。
     """
     direct = uploader is not None and uploader.direct
-    sink = None
-    if not direct:
+    fd_mode = sink is not None
+    if not direct and sink is None:
         if destination.exists():
             raise FileExistsError(f"保存先に同じ名前のファイルがあります: {destination.name}")
         sink = FileSink(destination)
@@ -366,21 +433,30 @@ async def _stream_save(client: DTCPClient, target, destination: Path, data_dir: 
         except asyncio.CancelledError:
             await task
     if uploader is not None:
-        uploader.finish_input(written, digest.hexdigest(), None if direct else destination)
+        uploader.finish_input(written, digest.hexdigest(), None if (direct or fd_mode) else destination)
     return written
 
 
 def save(data_dir: str, location: str, recording_id: str, output_path: str, write_sidecar: bool = True,
-         pc_mode: str = "", pc_host: str = "", pc_port: str = "", pc_token: str = "", pc_delete: bool = False) -> str:
+         pc_mode: str = "", pc_host: str = "", pc_port: str = "", pc_token: str = "", pc_delete: bool = False,
+         out_fd: int = -1, read_fd: int = -1) -> str:
     """録画を取得する。
 
     pc_mode: "" = スマホに保存するだけ / "tee" = 保存しながら自宅PCへ送る / "direct" = 保存せずPCへ直接送る。
     pc_delete: "tee" のとき、PC側で内容の一致を確認できたらスマホ側のファイルを消す。
+    out_fd / read_fd: 選んだ保存先フォルダへ直接保存するときに、画面側が開いて渡す書き込み用・読み戻し用の記述子。
+        このとき output_path はファイル名だけを表し、確定時の名前変更や削除は画面側が行う。記述子はここで必ず閉じる。
     """
     import http.client
     root, _ = _paths(data_dir)
     destination = Path(output_path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd_mode = out_fd >= 0 and pc_mode != "direct"
+    sink = None
+    if fd_mode:
+        sink = _FdSink(out_fd)
+    else:
+        _close_fd(out_fd)
+        destination.parent.mkdir(parents=True, exist_ok=True)
     (root / _CANCEL_NAME).unlink(missing_ok=True)
     (root / _PROGRESS_NAME).write_text(json.dumps({"written": 0, "total": None}), encoding="utf-8")
     pc_mode = pc_mode if pc_mode in ("tee", "direct") else ""
@@ -401,8 +477,14 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
             if not state.get("folder_ok"):
                 raise _PcError(str(state.get("message") or "PC側の保存先フォルダが見つかりません"))
             pc_free = int(state.get("free") or 0)
-            uploader = _PcLiveUploader(link, root, destination.name,
-                                       None if direct else FileSink(destination).pending_path)
+            if direct:
+                uploader = _PcLiveUploader(link, root, destination.name)
+            elif fd_mode:
+                if read_fd < 0:
+                    raise _PcError("保存先のファイルを読み戻せないため、保存しながら送る方式は使えません")
+                uploader = _PcLiveUploader(link, root, destination.name, file_obj=os.fdopen(os.dup(read_fd), "rb"))
+            else:
+                uploader = _PcLiveUploader(link, root, destination.name, FileSink(destination).pending_path)
         async def run():
             store = DeviceStore(root / "pydtcpip")
             credentials = store.load_credentials()
@@ -414,15 +496,24 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
                 target, resource_index, fallback = _choose_resource(recording)
                 size_hint = getattr(target, "cleartext_size", None) or getattr(target, "size", None)
                 if not direct and size_hint:
-                    phone_free = shutil.disk_usage(destination.parent).free
-                    if phone_free < size_hint + 64 * 1024 * 1024:
-                        raise _PcError(f"スマホの空き容量が足りません（必要 約{size_hint / 1024 ** 3:.1f} GB / 空き {phone_free / 1024 ** 3:.1f} GB）")
+                    phone_free = None
+                    if fd_mode:
+                        try:
+                            stats = os.fstatvfs(out_fd)
+                            phone_free = stats.f_bavail * stats.f_frsize
+                        except OSError:
+                            pass  # 空きを調べられない保存先では、確認を省いてそのまま進む
+                    else:
+                        phone_free = shutil.disk_usage(destination.parent).free
+                    if phone_free is not None and phone_free < size_hint + 64 * 1024 * 1024:
+                        where = "保存先" if fd_mode else "スマホ"
+                        raise _PcError(f"{where}の空き容量が足りません（必要 約{size_hint / 1024 ** 3:.1f} GB / 空き {phone_free / 1024 ** 3:.1f} GB）")
                 if uploader is not None:
                     if size_hint and pc_free < size_hint + 64 * 1024 * 1024:
                         raise _PcError("PC側の保存先の空き容量が足りません")
                     uploader.start()
                 async with DTCPClient(credentials, srm=store.load_srm(), on_srm_update=store.save_srm) as client:
-                    written = await _stream_save(client, target, destination, root, uploader)
+                    written = await _stream_save(client, target, destination, root, uploader, sink)
                 return recording, resource_index, fallback, written
         recording, resource_index, fallback, written = asyncio.run(run())
         pc = None
@@ -444,9 +535,13 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
             pass
         if direct:
             report = ["検証: 自宅PCへ直接送ったため、TSの簡易検査は行っていません（PC側で内容の一致は確認済み）"]
+        elif fd_mode:
+            report = (_verify_ts(_Readable(destination.name, fd=read_fd), expected) if read_fd >= 0
+                      else ["検証: 保存先のファイルを読み戻せないため、TSの簡易検査は行っていません"])
         else:
             report = _verify_ts(destination, expected)
         sidecar_path = None
+        sidecar_text = ""
         if write_sidecar:
             sidecar = {
                 "schema": 1, "title": recording.title, "program_name": recording.title,
@@ -456,13 +551,15 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
                 "fallback_resource": fallback, "saved_bytes": written,
                 "verification": report, "source_location": location,
             }
-            if direct:
+            sidecar_text = json.dumps(sidecar, ensure_ascii=False, indent=2, default=str)
+            if direct or fd_mode:
+                # PCへ送るための一時ファイル。選んだ保存先フォルダへは、画面側が sidecar_text を書く
                 temp_sidecar = root / "pc_tmp" / (destination.name + ".diga.json")
                 temp_sidecar.parent.mkdir(parents=True, exist_ok=True)
                 sidecar_path = temp_sidecar
             else:
                 sidecar_path = destination.with_suffix(destination.suffix + ".diga.json")
-            sidecar_path.write_text(json.dumps(sidecar, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            sidecar_path.write_text(sidecar_text, encoding="utf-8")
         if pc is not None and pc["sent"]:
             if sidecar_path is not None:
                 try:
@@ -470,7 +567,7 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
                 except (_PcError, _PcCancelled) as ex:
                     pc["sent"] = direct  # 直接送信ではTS本体は届いているので成功扱いのまま注記する
                     pc["message"] = f"番組情報(.diga.json)を送れませんでした: {ex}"
-            if pc_mode == "tee" and pc_delete and pc["sent"]:
+            if pc_mode == "tee" and pc_delete and pc["sent"] and not fd_mode:  # 選んだ保存先のファイルは画面側が消す
                 destination.unlink(missing_ok=True)
                 if sidecar_path is not None:
                     sidecar_path.unlink(missing_ok=True)
@@ -482,8 +579,9 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
                      recording_id=recording.id, pc=bool(pc is not None and pc["sent"]))
         final = {"written": written, "total": written, "done": True}
         (root / _PROGRESS_NAME).write_text(json.dumps(final), encoding="utf-8")
-        return _result(True, path="" if direct else str(destination), written=written, resource_index=resource_index,
-                       fallback=fallback, verification=report, title=recording.title, pc=pc)
+        return _result(True, path="" if (direct or fd_mode) else str(destination), written=written,
+                       resource_index=resource_index, fallback=fallback, verification=report, title=recording.title, pc=pc,
+                       name=destination.name, sidecar_text=sidecar_text if fd_mode else "")
     except _PcCancelled as ex:
         _LOG.warning("stage=save cancelled during pc send")
         return _result(False, cancelled=True, error={"type": "中断", "message": str(ex), "traceback": ""})
@@ -494,6 +592,9 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
         _LOG.exception("stage=save failed")
         return _result(False, error=_safe_error(ex))
     finally:
+        if sink is not None:
+            sink.close()
+        _close_fd(read_fd)
         if uploader is not None and uploader.is_alive():
             uploader.abort()
             uploader.join(timeout=60)
@@ -520,7 +621,18 @@ def progress(data_dir: str) -> str:
         return json.dumps({"written": 0, "total": None})
 
 
-def scan_saved(data_dir: str, recordings_dir: str) -> str:
+def history_names(data_dir: str) -> str:
+    """記録に番組情報が残っているファイル名の一覧(画面側が、番組情報ファイルを読む必要があるか決めるのに使う)."""
+    root, _ = _paths(data_dir)
+    return json.dumps([name for name, entry in _history_load(root).items() if entry.get("title")], ensure_ascii=False)
+
+
+def scan_saved(data_dir: str, recordings_dir: str, listing_json: str = "") -> str:
+    """保存済みの録画を一覧にする。
+
+    listing_json: 選んだ保存先フォルダの中身。画面側が調べて
+        [{"name", "size", "modified", "uri", "sidecar"(番組情報の中身。無ければ省略)}] の形で渡す。
+    """
     root, _ = _paths(data_dir)
     folder = Path(recordings_dir)
     rows = []
@@ -543,6 +655,30 @@ def scan_saved(data_dir: str, recordings_dir: str) -> str:
                      "verification": metadata.get("verification", []),
                      "pc_sent": bool(history.get(path.name, {}).get("pc_sent")),
                      "pc_time": history.get(path.name, {}).get("pc_time", "")})
+    try:
+        listing = json.loads(listing_json) if listing_json else []
+    except ValueError:
+        listing = []
+    for item in listing:
+        name = str(item.get("name") or "")
+        if not name.lower().endswith(".ts"):
+            continue
+        metadata = {}
+        if item.get("sidecar"):
+            try:
+                metadata = json.loads(item["sidecar"])
+            except Exception:
+                metadata = {}
+        past = history.get(name, {})
+        rows.append({"path": "", "uri": item.get("uri", ""), "name": name,
+                     "title": metadata.get("program_name") or metadata.get("title") or past.get("title") or Path(name).stem,
+                     "date": metadata.get("broadcast_date") or metadata.get("date") or past.get("date") or "",
+                     "duration": metadata.get("duration") or past.get("duration") or "",
+                     "channel": metadata.get("channel") or past.get("channel") or "",
+                     "size": int(item.get("size") or 0), "modified": item.get("modified", 0),
+                     "recording_id": metadata.get("recording_id") or past.get("recording_id") or "",
+                     "verification": metadata.get("verification", []),
+                     "pc_sent": bool(past.get("pc_sent")), "pc_time": past.get("pc_time", "")})
     rows.sort(key=lambda r: (str(r.get("date") or ""), str(r.get("title") or "")))
     on_phone = {row["name"] for row in rows}
     sent_rows = [entry for name, entry in history.items() if entry["pc_sent"] and name not in on_phone]
@@ -557,9 +693,9 @@ def _csv_text(value: Any) -> str:
     return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
-def export_csv(data_dir: str, recordings_dir: str, csv_path: str) -> str:
+def export_csv(data_dir: str, recordings_dir: str, csv_path: str, listing_json: str = "") -> str:
     """スマホにある録画と、自宅PCへ送った録画(スマホから消したものを含む)を1つのCSVに出す."""
-    response = json.loads(scan_saved(data_dir, recordings_dir))
+    response = json.loads(scan_saved(data_dir, recordings_dir, listing_json))
     if not response.get("ok"):
         return _result(False, error=response.get("error"))
     root, _ = _paths(data_dir)
@@ -582,7 +718,8 @@ def export_csv(data_dir: str, recordings_dir: str, csv_path: str) -> str:
                                  f"{size / (1024 ** 3):.2f}", size, _csv_text(row.get("name", "")),
                                  "はい" if row.get("on_phone") else "いいえ",
                                  "はい" if row.get("pc_sent") else "いいえ", row.get("pc_time", ""),
-                                 row.get("fetched_at", ""), _csv_text(row.get("path", "")), _csv_text(row.get("recording_id", ""))])
+                                 row.get("fetched_at", ""), _csv_text(row.get("path") or ("保存先フォルダ" if row.get("uri") else "")),
+                                 _csv_text(row.get("recording_id", ""))])
         _LOG.info("stage=csv export count=%d", len(lines))
         return _result(True, path=csv_path, count=len(lines))
     except Exception as ex:
@@ -754,11 +891,11 @@ class _PcLiveUploader(threading.Thread):
     渡さなければ feed() で受け取ったデータをメモリから送る(直接送る)。
     """
 
-    def __init__(self, link: _PcLink, root: Path, name: str, file_path: Path | None = None):
+    def __init__(self, link: _PcLink, root: Path, name: str, file_path: Path | None = None, file_obj=None):
         super().__init__(daemon=True)
         self.link, self.root, self.name = link, root, name
         self.file_path, self.final_path = file_path, None
-        self.direct = file_path is None
+        self.direct = file_path is None and file_obj is None
         self.sent = 0
         self.done = False       # PC側で内容の一致まで確認できた
         self.cancelled = False
@@ -769,7 +906,7 @@ class _PcLiveUploader(threading.Thread):
         self._buffered = 0
         self._final: tuple[int, str] | None = None
         self._abort = threading.Event()
-        self._fh = None
+        self._fh = file_obj     # 選んだ保存先フォルダに書いている最中のファイル(読み戻し用に開いてあるもの)
         self._reopened = False
         self._last_report = 0.0
 
@@ -976,12 +1113,13 @@ def _pc_wait(root: Path, seconds: float) -> None:
         time.sleep(0.25)
 
 
-def _pc_send_one(link: _PcLink, root: Path, path: Path, base: int, grand_total: int) -> str:
+def _pc_send_one(link: _PcLink, root: Path, source: "Path | _Readable", base: int, grand_total: int) -> str:
     """1ファイルを送る。戻り値は 'sent' か 'already'."""
     import hashlib
     import http.client
-    size = path.stat().st_size
-    name = path.name
+    readable = _Readable.of(source)
+    size = readable.size()
+    name = readable.name
     progress_path = root / _PROGRESS_NAME
     last = 0.0
 
@@ -997,7 +1135,7 @@ def _pc_send_one(link: _PcLink, root: Path, path: Path, base: int, grand_total: 
 
     failures = 0
     offset = None
-    with open(path, "rb") as fh:
+    with readable.open() as fh:
         while True:
             if (root / _CANCEL_NAME).exists():
                 raise _PcCancelled("ユーザー操作で中断されました")
@@ -1056,38 +1194,60 @@ def _pc_send_one(link: _PcLink, root: Path, path: Path, base: int, grand_total: 
     return "sent"
 
 
-def pc_send(data_dir: str, host: str, port: str, token: str, file_path: str) -> str:
-    """保存済みTSと、あれば番組情報(.diga.json)を自宅PCへ送る。スマホ側のファイルは消さない."""
+def pc_send(data_dir: str, host: str, port: str, token: str, file_path: str,
+            fd: int = -1, name: str = "", sidecar_text: str = "") -> str:
+    """保存済みTSと、あれば番組情報(.diga.json)を自宅PCへ送る。スマホ側のファイルは消さない。
+
+    fd を渡すと、選んだ保存先フォルダのファイルとして、その記述子から読む(name がファイル名、
+    sidecar_text が番組情報の中身)。記述子はここで必ず閉じる。
+    """
     root, _ = _paths(data_dir)
-    source = Path(file_path)
     (root / _CANCEL_NAME).unlink(missing_ok=True)
     (root / _PROGRESS_NAME).write_text(json.dumps({"written": 0, "total": None}), encoding="utf-8")
-    _LOG.info("stage=pc_send start name=%s", source.name)
     link = None
+    temp_sidecar = None
     try:
-        if not source.is_file():
-            raise _PcError(f"ファイルが見つかりません: {source.name}")
-        files = [source]
-        sidecar = Path(str(source) + ".diga.json")
-        if sidecar.is_file():
-            files.append(sidecar)
-        grand_total = sum(f.stat().st_size for f in files)
+        sidecar_content = ""
+        if fd >= 0:
+            if not name:
+                raise _PcError("ファイル名が渡されていません")
+            source = _Readable(name, fd=fd)
+            files: list[Any] = [source]
+            if sidecar_text:
+                temp_sidecar = root / "pc_tmp" / (name + ".diga.json")
+                temp_sidecar.parent.mkdir(parents=True, exist_ok=True)
+                temp_sidecar.write_text(sidecar_text, encoding="utf-8")
+                files.append(temp_sidecar)
+                sidecar_content = sidecar_text
+        else:
+            path = Path(file_path)
+            if not path.is_file():
+                raise _PcError(f"ファイルが見つかりません: {path.name}")
+            source = _Readable(path.name, path=path)
+            files = [source]
+            sidecar = Path(str(path) + ".diga.json")
+            if sidecar.is_file():
+                files.append(sidecar)
+                sidecar_content = sidecar.read_text(encoding="utf-8")
+        _LOG.info("stage=pc_send start name=%s", source.name)
+        sizes = [_Readable.of(f).size() for f in files]
+        grand_total = sum(sizes)
         link = _PcLink(host, port, token)
         outcomes = []
         base = 0
-        for f in files:
+        for f, size in zip(files, sizes):
             outcomes.append(_pc_send_one(link, root, f, base, grand_total))
-            base += f.stat().st_size
+            base += size
         (root / _PROGRESS_NAME).write_text(json.dumps({"written": grand_total, "total": grand_total, "done": True}), encoding="utf-8")
         meta: dict[str, Any] = {}
-        if sidecar.is_file():
+        if sidecar_content:
             try:
-                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                meta = json.loads(sidecar_content)
             except Exception:
                 meta = {}
-        _history_add(root, event="send", name=source.name, title=meta.get("program_name") or meta.get("title") or source.stem,
+        _history_add(root, event="send", name=source.name, title=meta.get("program_name") or meta.get("title") or Path(source.name).stem,
                      date=meta.get("broadcast_date") or meta.get("date") or "", channel=meta.get("channel", ""),
-                     duration=meta.get("duration", ""), size=source.stat().st_size,
+                     duration=meta.get("duration", ""), size=sizes[0],
                      recording_id=meta.get("recording_id", ""), pc=True)
         _LOG.info("stage=pc_send complete name=%s bytes=%d outcome=%s", source.name, grand_total, outcomes[0])
         return _result(True, name=source.name, bytes=grand_total, already=outcomes[0] == "already")
@@ -1103,4 +1263,7 @@ def pc_send(data_dir: str, host: str, port: str, token: str, file_path: str) -> 
     finally:
         if link is not None:
             link.close()
+        _close_fd(fd)
+        if temp_sidecar is not None:
+            temp_sidecar.unlink(missing_ok=True)
         (root / _CANCEL_NAME).unlink(missing_ok=True)
