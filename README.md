@@ -1,69 +1,103 @@
-# 録画便（Rokuga-Bin）Android版（開発中）
+# 録画便（Rokuga-Bin）
 
-レコーダーの録画をスマホで受け取り、自宅PCまで届けるアプリです。旧名は「DIGA録画取得」（DigaMobile）。アプリの内部ID `jp.tatata.digamobile` は、上書き更新を続けられるよう旧名のままにしています。
+レコーダーの録画をスマホで受け取り、自宅のPCまで届けるAndroidアプリです。
 
-対象: Android 8.0以降 / ARM64。主な確認対象は Sony SOG06 / Android 14、Panasonic TZ-BT9000BW。
+- 同じWi-Fiにあるレコーダーを探して、録画を選んで取得します。
+- 取得した録画は、Tailscale経由で自宅PC（外付けHDDも可）へ送れます。外出先からでも送れます。
+- 取得しながら同時に送る、スマホに保存せず直接送る、といった方法も選べます。
 
-## 現在の実装範囲
+開発中のアプリです。作者の環境で動かしながら作っているもので、動作の保証はありません。
 
-- DLNA/SSDPレコーダー検索
-- フォルダ階層の閲覧
-- 録画一覧と複数選択
-- フォルダをまたぐ保存リスト
-- DTCP-IP **Stream** による受信（GET Moveは呼び出さない）
-- オリジナル優先、選択できない場合のMove専用リソース除外フォールバック
-- `.part` を使った一時保存と確定
-- 受信中断要求、進捗ファイル
-- TS同期バイト等の簡易検査
-- 番組情報 `.ts.diga.json` 保存
-- 保存済み録画一覧、CSV出力、TSファイルの書き出し
-- ログローテーション、例外スタックトレース、ログ書き出し
-- credentials.envのファイル選択読み込み。鍵はアプリの内部領域に保存し、画面・ログには出さない
-- SSDP検索時のAndroid Wi-Fi MulticastLock
-- 保存済みTSを自宅PCへ送る機能（Tailscale経由、途中再開、SHA-256照合。PC側は `pc_receiver/` の受信ソフト）
-- 取得・送信中の通知欄表示（進み具合つき。処理中はフォアグラウンドサービスでアプリを保持）と、終了時の通知
-- 保存リストは取得後も残り、項目ごとに「終わりました／失敗／要確認」を表示
-- 自宅PCへ送った録画の記録（スマホから消した録画も「保存済み」とCSVに出る）
-- 画面を「レコーダー／保存リスト／保存済み／設定」の4タブに整理
-- 取得方法の選択: スマホに保存する / 保存しながら自宅PCへ送る（照合後にスマホ側を自動削除するオプションあり）/ 保存せず自宅PCへ直接送る
+## ダウンロード
 
-## リリースとアップデート
+| 入れるもの | 入れる場所 | 入手先 |
+| --- | --- | --- |
+| アプリ本体（`Rokuga-Bin-x.y.z.apk`） | スマホ | [最新のリリース](https://github.com/tatata17/Rokuga-Bin/releases/latest) |
+| PC受信ソフト（`diga_pc_receiver.pyw`） | 自宅のPC | [直接ダウンロード](https://github.com/tatata17/Rokuga-Bin/releases/latest/download/diga_pc_receiver.pyw) / [ソース](pc_receiver/diga_pc_receiver.pyw) |
 
-- `v0.3.0` のようなタグをpushするか、Actionsの「Android APK」を版番号つきで手動実行すると、固定の署名鍵でビルドしたAPKがGitHub Releasesに公開されます。
+PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です。
+
+## 必要なもの
+
+- Android 8.0以降のスマホ（ARM64）
+- DLNA / DTCP-IP対応のレコーダー（スマホと同じWi-Fiにつながっていること）
+- `credentials.env`（pydtcpip用の資格情報）。このリポジトリにもAPKにも含まれていません。各自で用意してください
+- 自宅PCへ送る場合: PCに [Python](https://www.python.org/) 3.10以降、スマホとPCの両方に [Tailscale](https://tailscale.com/)
+
+## 使い方
+
+### 1. スマホの準備
+
+1. APKをインストールして起動します。通知の許可を聞かれたら許可します（取得中の進み具合が通知欄に出ます）。
+2. 「設定」→「鍵を読み込む」で `credentials.env` を選びます。
+
+### 2. 録画を取得する
+
+1. 「レコーダー」で「レコーダーを検索」を押し、出てきたレコーダーを選びます。
+2. フォルダをたどって、取得したい録画にチェックを入れ、「選択した ○ 件を保存リストへ」を押します。
+3. 「保存リスト」で「取得開始」を押します。
+
+取得が終わった項目はリストに残り、「終わりました」「失敗」「要確認」のどれかが付きます。
+
+### 3. 自宅PCへ送る（使う場合）
+
+1. スマホとPCの両方でTailscaleにログインし、接続します。
+2. PCで `diga_pc_receiver.pyw` を起動し、「参照…」で保存先フォルダを選びます。Windowsファイアウォールの確認が出たら許可します。
+3. PCの画面に出ている「PCのアドレス」「ポート」「合言葉」を、スマホの「設定」→「自宅PC」に入力し、「保存して接続テスト」を押します。
+4. 「保存済み」で「自宅PCへ送る」を押します。
+
+送っている間、PCは電源を入れたまま（スリープなし）で、受信ソフトを開いておく必要があります。詳しくは [pc_receiver/README.md](pc_receiver/README.md) を見てください。
+
+## 取得方法
+
+「設定」→「取得方法」で選びます。
+
+| 取得方法 | 動き | 向いている場面 |
+| --- | --- | --- |
+| スマホに保存する | スマホの中に保存します。あとから自宅PCへ送れます | PCにつながらない場所で取得するとき |
+| 保存しながら自宅PCへ送る | スマホに書き込みながら、書けた分から送ります。確認後にスマホ側を自動で消す設定もあります | ふだん使い。通信が切れても続きから送れます |
+| 保存せず自宅PCへ直接送る | スマホには保存しません | スマホの空きがほとんどないとき |
+
+- 自宅PCへ送る方法では、録画ごとに取得前にPCへ届くかを確認し、届かなければその録画は取得しません。
+- PC側で内容が元と一致したとき（SHA-256）だけ、送信完了として扱います。
+- 「直接送る」は、PCへの通信が回復しないまま再試行が尽きると、その録画は取得し直しになります。
+
+## 一覧とCSV
+
+「保存済み」には、スマホにある録画と、自宅PCへ送った記録（スマホから消したものを含む）が出ます。「一覧をCSVで書き出す」で、両方をまとめたCSVを保存できます。
+
+## アップデート
+
+「設定」→「アプリの更新」→「アップデートを確認」で、このリポジトリの最新リリースを調べて更新できます。v0.3.0以降どうしなら、鍵・設定・保存済みの録画を残したまま上書きできます。
+
+## 注意
+
+- 取得には DTCP-IP の **Stream** だけを使います。録画のコピー回数を消費し得る GET Move は使いません。
+- `credentials.env` はアプリの内部領域に保存し、画面やログには出しません。公開の場所に置いたり、リポジトリに入れたりしないでください。
+- 取得した録画は、ご自身で楽しむ範囲で使ってください。
+- 同梱している pydtcpip はMITライセンスですが、DTCP-IPに関する第三者の特許や技術ライセンスまで許諾するものではありません。
+
+## 確認状況
+
+- 作者の環境（Android 14のスマホ）で、レコーダーからの取得と自宅PCへの接続が動くことを確認しています。
+- 自宅PCへの送信まわり（再開、途中切断、内容の照合、中断など）は、自動テストで確認しています。
+- 未確認: 画面を消したままの長時間動作、「直接送る」で回線が遅いときのレコーダー側の挙動、アプリ内アップデート、作者の環境以外の機種。
+- 依存ライブラリのうち aiohttp 3.14.0 と cryptography 43.0.1 は、pydtcpip が求める版（3.14.5 / 50.0.2 以上）より古いものです。Android用に配布されている版がこれしかないための暫定で、互換性は実際に動かして確かめている範囲に限られます。
+
+## 開発者向け
+
+### 構成
+
+- `app/` … Androidアプリ。画面はKotlin（`MainActivity.kt`）、通信と保存はPython（`android_api.py`、[Chaquopy](https://chaquo.com/chaquopy/) で同梱）
+- `app/src/main/python/pydtcpip/` … pydtcpip 1.0.3 のソース（[License.txt](License.txt)、[PYDTCPIP_README.md](PYDTCPIP_README.md)、[SOURCE_REFERENCE.md](SOURCE_REFERENCE.md)）
+- `pc_receiver/` … PC受信ソフト（Python標準ライブラリのみ）
+
+ビルド環境: Android Gradle Plugin 8.13.2 / Chaquopy 17.2.0 / CPython 3.13 / `arm64-v8a` / `minSdk 26` / `targetSdk 35`
+
+アプリの内部ID（`jp.tatata.digamobile`）と一部のファイル名は、旧名「DIGA録画取得（DigaMobile）」のままです。上書き更新を続けられるようにするためです。
+
+### ビルドとリリース
+
+- `main` へのpushで、GitHub Actions（`.github/workflows/android.yml`）がAPKをビルドし、Artifactに置きます。
+- Actionsの「Android APK」を版番号（例: `0.4.1`）つきで手動実行するか、`v0.4.1` のようなタグをpushすると、固定の署名鍵でビルドしたAPKとPC受信ソフトがReleasesに公開されます。
 - 署名鍵はリポジトリのSecrets（`KEYSTORE_BASE64` と `KEYSTORE_PASSWORD`）から読みます。鍵そのものはリポジトリに置きません。
-- アプリの「設定」→「アップデートを確認」で、公開中の最新版を調べてインストールできます。同じ鍵で署名した版どうしなら、鍵・設定・保存済み録画を残したまま上書きできます。
-
-## 未完了・未検証
-
-これはまだ完成APKではありません。次の項目は実装・実機確認が残っています。
-
-- Windows版のタブ式複数フォルダ閲覧、一覧の列ソート、保存済み番組の再照合
-- 保存前プレビュー（Windows版のVLCパイプ相当）
-- Android SAFへの保存先フォルダ選択を含む保存先UI
-- TZ-BT9000BWでのSSDP発見、DIDL解析、DR/HEVCリソース選択、DTCP-IP実受信
-- Android ARM64用の依存wheel整合性。提供元pydtcpipの現在の要件は `aiohttp>=3.14.5` と `cryptography>=50.0.2`。公開されているAndroid ARM64 wheel indexで確認できたCPython 3.13版は、aiohttp 3.14.0、cryptography 43.0.1が中心。現状のGradle設定はこの2版を仮採用してビルド可能性を調べる構成だが、上流が宣言する最低版を満たさないため、API互換性・セキュリティ・DTCP-IP実通信は未検証。これを完成扱いにはしない
-- Android SDK/Gradleでの実ビルド、APK署名、SOG06での動作確認
-
-## ビルド構成
-
-- Android Gradle Plugin 8.13.2
-- Chaquopy 17.2.0
-- CPython 3.13
-- Android向けwheel暫定版: aiohttp 3.14.0 / cryptography 43.0.1（pydtcpip上流の宣言要件未満。実機検証前の仮設定）
-- ARM64 (`arm64-v8a`)
-- `minSdk 26`, `targetSdk 35`
-
-`.github/workflows/android.yml` はGitHub Actions上でDebug APKをビルドしてArtifactにするためのワークフローです。現状この作業環境にはAndroid SDK/Gradleがなく、ネットワークDNSも使えないため、ここでAPKのビルド・検証はできていません。
-
-## 資格情報
-
-`credentials.env` はアプリ内の `files/diga/pydtcpip/credentials.env` に保存します。必要な行名は次の2つです。
-
-- `PYDTCPIP_CERTIFICATE=`
-- `PYDTCPIP_PRIVATE_KEY=`
-
-ファイルをAPKに同梱しないでください。SRMは `files/diga/pydtcpip/srm.bin` に保存します。
-
-## StreamとMove
-
-本アプリは `DTCPClient.stream()` のみを使います。GET Moveは録画のコピー回数を消費し得るため実装経路から除外しています。pydtcpipの上流ソースとMITライセンス表記は同梱しています。DTCP-IP関連の第三者特許・技術ライセンスまでMITライセンスで許諾されるものではありません。

@@ -14,6 +14,7 @@ on:
       - '*.gradle'
       - 'settings.gradle'
       - 'gradle.properties'
+      - 'pc_receiver/**'
       - '.github/workflows/android.yml'
 
 permissions:
@@ -92,8 +93,9 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
           APK: ${{ steps.apk.outputs.name }}
         run: |
+          RECEIVER=pc_receiver/diga_pc_receiver.pyw
           if gh release view "v$VERSION" > /dev/null 2>&1; then
-            gh release upload "v$VERSION" "$APK" --clobber
+            gh release upload "v$VERSION" "$APK" "$RECEIVER" --clobber
           else
-            gh release create "v$VERSION" "$APK" --title "録画便 $VERSION" --generate-notes --target "$GITHUB_SHA"
+            gh release create "v$VERSION" "$APK" "$RECEIVER" --title "録画便 $VERSION" --generate-notes --target "$GITHUB_SHA"
           fi
