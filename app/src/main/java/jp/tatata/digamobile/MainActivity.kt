@@ -292,7 +292,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openCredentials() { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "text/*" }, OPEN_CREDENTIALS) }
+    private fun openCredentials() { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }, OPEN_CREDENTIALS) }
 
     @Deprecated("Deprecated in Android API; result API kept for broad device compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

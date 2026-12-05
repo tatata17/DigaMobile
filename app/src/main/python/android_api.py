@@ -14,6 +14,9 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+# Android wheels of cryptography ship without OpenSSL's legacy provider; only AES is used here.
+os.environ.setdefault("CRYPTOGRAPHY_OPENSSL_NO_LEGACY", "1")
+
 from pydtcpip import Container, DLNAClient, DTCPClient, Recording
 from pydtcpip.errors import DTCPError
 from pydtcpip.events import MediaInfoReceived, TransferProgressed, TransferStarted
