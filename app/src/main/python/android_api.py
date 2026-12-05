@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import csv
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -246,11 +248,19 @@ def _verify_ts(path: Path, expected_seconds: float | None) -> list[str]:
     return [f"検証: 欠落なし ({packets} パケット)。長さは判定できませんでした"]
 
 
-async def _stream_save(client: DTCPClient, target, destination: Path, data_dir: Path) -> int:
-    if destination.exists():
-        raise FileExistsError(f"保存先に同じ名前のファイルがあります: {destination.name}")
-    sink = FileSink(destination)
-    sink.pending_path.unlink(missing_ok=True)
+async def _stream_save(client: DTCPClient, target, destination: Path, data_dir: Path, uploader=None) -> int:
+    """録画を受信する。uploader があれば、届いた分から自宅PCへも送る。
+
+    uploader.direct が真のときはスマホには保存せず、メモリ経由でPCへ直接送る。
+    """
+    direct = uploader is not None and uploader.direct
+    sink = None
+    if not direct:
+        if destination.exists():
+            raise FileExistsError(f"保存先に同じ名前のファイルがあります: {destination.name}")
+        sink = FileSink(destination)
+        sink.pending_path.unlink(missing_ok=True)
+    digest = hashlib.sha256() if uploader is not None else None
     expected = getattr(target, "cleartext_size", None)
     cap = expected * 3 + 256 * 1024 * 1024 if expected else None
     total = expected or getattr(target, "size", None)
@@ -270,7 +280,10 @@ async def _stream_save(client: DTCPClient, target, destination: Path, data_dir: 
             now = time.monotonic()
             if now - state["last"] >= 0.4 or (total and event.written_bytes >= total):
                 state["last"] = now
-                progress_path.write_text(json.dumps({"written": event.written_bytes, "total": total}), encoding="utf-8")
+                snapshot = {"written": event.written_bytes, "total": total}
+                if uploader is not None:
+                    snapshot["sent"] = uploader.sent
+                progress_path.write_text(json.dumps(snapshot), encoding="utf-8")
 
     async def write_cb(chunk: bytes):
         if (data_dir / _CANCEL_NAME).exists():
@@ -278,32 +291,80 @@ async def _stream_save(client: DTCPClient, target, destination: Path, data_dir: 
         state["written"] += len(chunk)
         if cap is not None and state["written"] > cap:
             raise DTCPError("機器の申告サイズを大きく超えたため中止しました")
-        await sink.write(chunk)
+        if digest is not None:
+            digest.update(chunk)
+        if not direct:
+            await sink.write(chunk)
+            return
+        # 直接送信: メモリに積み、PCへの送信が追いつくまでレコーダーからの受信を待たせる
+        uploader.feed(chunk)
+        while uploader.buffered > _PC_DIRECT_BUFFER:
+            if uploader.error or uploader.cancelled or not uploader.is_alive():
+                break
+            if (data_dir / _CANCEL_NAME).exists():
+                raise asyncio.CancelledError("ユーザー操作で中断されました")
+            await asyncio.sleep(0.05)
+        if uploader.cancelled:
+            raise asyncio.CancelledError("ユーザー操作で中断されました")
+        if uploader.error:
+            raise _PcError("自宅PCへ送れなくなったため取得を中止しました: " + uploader.error)
 
     try:
         written = await client.stream(target, write_cb, on_event=on_event)
         if written == 0 or (expected is not None and written < expected):
             raise DTCPError("受信データが機器の申告サイズより短く、録画全体を取得できていない可能性があります")
-        await sink.persist()
+        if sink is not None:
+            await sink.persist()
     except BaseException:
-        await sink.discard()
+        if uploader is not None:
+            uploader.abort()
+        if sink is not None:
+            await sink.discard()
         raise
-    task = asyncio.create_task(sink.commit())
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
+    if sink is not None:
+        task = asyncio.create_task(sink.commit())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+    if uploader is not None:
+        uploader.finish_input(written, digest.hexdigest(), None if direct else destination)
     return written
 
 
-def save(data_dir: str, location: str, recording_id: str, output_path: str, write_sidecar: bool = True) -> str:
+def save(data_dir: str, location: str, recording_id: str, output_path: str, write_sidecar: bool = True,
+         pc_mode: str = "", pc_host: str = "", pc_port: str = "", pc_token: str = "", pc_delete: bool = False) -> str:
+    """録画を取得する。
+
+    pc_mode: "" = スマホに保存するだけ / "tee" = 保存しながら自宅PCへ送る / "direct" = 保存せずPCへ直接送る。
+    pc_delete: "tee" のとき、PC側で内容の一致を確認できたらスマホ側のファイルを消す。
+    """
+    import http.client
     root, _ = _paths(data_dir)
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     (root / _CANCEL_NAME).unlink(missing_ok=True)
     (root / _PROGRESS_NAME).write_text(json.dumps({"written": 0, "total": None}), encoding="utf-8")
-    _LOG.info("stage=save start recording_id=%s", recording_id)
+    pc_mode = pc_mode if pc_mode in ("tee", "direct") else ""
+    direct = pc_mode == "direct"
+    link = None
+    uploader = None
+    pc_free = 0
+    temp_sidecar = None
+    _LOG.info("stage=save start recording_id=%s pc_mode=%s", recording_id, pc_mode or "none")
     try:
+        if pc_mode:
+            # 取得を始める前に、PCに届くか・保存先が使えるかを確かめる
+            link = _PcLink(pc_host, pc_port, pc_token)
+            try:
+                state = _pc_check(link.request("GET", "/ping", {}, timeout=15.0))
+            except (OSError, http.client.HTTPException) as ex:
+                raise _PcError(_pc_network_message(ex)) from None
+            if not state.get("folder_ok"):
+                raise _PcError(str(state.get("message") or "PC側の保存先フォルダが見つかりません"))
+            pc_free = int(state.get("free") or 0)
+            uploader = _PcLiveUploader(link, root, destination.name,
+                                       None if direct else FileSink(destination).pending_path)
         async def run():
             store = DeviceStore(root / "pydtcpip")
             credentials = store.load_credentials()
@@ -313,10 +374,24 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
                 if not isinstance(recording, Recording):
                     raise RuntimeError("指定されたIDは録画ではありません")
                 target, resource_index, fallback = _choose_resource(recording)
+                if uploader is not None:
+                    size_hint = getattr(target, "cleartext_size", None) or getattr(target, "size", None)
+                    if size_hint and pc_free < size_hint + 64 * 1024 * 1024:
+                        raise _PcError("PC側の保存先の空き容量が足りません")
+                    uploader.start()
                 async with DTCPClient(credentials, srm=store.load_srm(), on_srm_update=store.save_srm) as client:
-                    written = await _stream_save(client, target, destination, root)
+                    written = await _stream_save(client, target, destination, root, uploader)
                 return recording, resource_index, fallback, written
         recording, resource_index, fallback, written = asyncio.run(run())
+        pc = None
+        if uploader is not None:
+            uploader.join()  # 残りの送信と、PC側での内容照合が終わるまで待つ
+            if direct and uploader.cancelled:
+                raise _PcCancelled("ユーザー操作で中断されました")
+            if direct and not uploader.done:
+                raise _PcError("自宅PCへ送りきれませんでした: " + (uploader.error or "原因不明"))
+            pc = {"sent": uploader.done, "deleted": False,
+                  "message": "" if uploader.done else ("中断しました" if uploader.cancelled else (uploader.error or "原因不明"))}
         expected = None
         try:
             raw = getattr(recording, "duration", None)
@@ -325,7 +400,11 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
                 expected = sum(v * (60 ** i) for i, v in enumerate(reversed(parts)))
         except Exception:
             pass
-        report = _verify_ts(destination, expected)
+        if direct:
+            report = ["検証: 自宅PCへ直接送ったため、TSの簡易検査は行っていません（PC側で内容の一致は確認済み）"]
+        else:
+            report = _verify_ts(destination, expected)
+        sidecar_path = None
         if write_sidecar:
             sidecar = {
                 "schema": 1, "title": recording.title, "program_name": recording.title,
@@ -335,16 +414,48 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
                 "fallback_resource": fallback, "saved_bytes": written,
                 "verification": report, "source_location": location,
             }
-            destination.with_suffix(destination.suffix + ".diga.json").write_text(
-                json.dumps(sidecar, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-        _LOG.info("stage=save complete bytes=%d resource=%d fallback=%s", written, resource_index, fallback)
-        (root / _PROGRESS_NAME).write_text(json.dumps({"written": written, "total": written, "done": True}), encoding="utf-8")
-        return _result(True, path=str(destination), written=written, resource_index=resource_index,
-                       fallback=fallback, verification=report, title=recording.title)
+            if direct:
+                temp_sidecar = root / "pc_tmp" / (destination.name + ".diga.json")
+                temp_sidecar.parent.mkdir(parents=True, exist_ok=True)
+                sidecar_path = temp_sidecar
+            else:
+                sidecar_path = destination.with_suffix(destination.suffix + ".diga.json")
+            sidecar_path.write_text(json.dumps(sidecar, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        if pc is not None and pc["sent"]:
+            if sidecar_path is not None:
+                try:
+                    _pc_send_one(link, root, sidecar_path, 0, sidecar_path.stat().st_size)
+                except (_PcError, _PcCancelled) as ex:
+                    pc["sent"] = direct  # 直接送信ではTS本体は届いているので成功扱いのまま注記する
+                    pc["message"] = f"番組情報(.diga.json)を送れませんでした: {ex}"
+            if pc_mode == "tee" and pc_delete and pc["sent"]:
+                destination.unlink(missing_ok=True)
+                if sidecar_path is not None:
+                    sidecar_path.unlink(missing_ok=True)
+                pc["deleted"] = True
+        _LOG.info("stage=save complete bytes=%d resource=%d fallback=%s pc=%s", written, resource_index, fallback,
+                  json.dumps(pc, ensure_ascii=False) if pc is not None else "none")
+        final = {"written": written, "total": written, "done": True}
+        (root / _PROGRESS_NAME).write_text(json.dumps(final), encoding="utf-8")
+        return _result(True, path="" if direct else str(destination), written=written, resource_index=resource_index,
+                       fallback=fallback, verification=report, title=recording.title, pc=pc)
+    except _PcCancelled as ex:
+        _LOG.warning("stage=save cancelled during pc send")
+        return _result(False, cancelled=True, error={"type": "中断", "message": str(ex), "traceback": ""})
+    except _PcError as ex:
+        _LOG.warning("stage=save failed pc send: %s", ex)
+        return _result(False, error={"type": "送信エラー", "message": str(ex), "traceback": ""})
     except BaseException as ex:
         _LOG.exception("stage=save failed")
         return _result(False, error=_safe_error(ex))
     finally:
+        if uploader is not None and uploader.is_alive():
+            uploader.abort()
+            uploader.join(timeout=60)
+        if link is not None:
+            link.close()
+        if temp_sidecar is not None:
+            temp_sidecar.unlink(missing_ok=True)
         (root / _CANCEL_NAME).unlink(missing_ok=True)
 
 
@@ -506,6 +617,212 @@ def _pc_check(payload: dict[str, Any]) -> dict[str, Any]:
 def _pc_network_message(ex: BaseException) -> str:
     return ("自宅PCに接続できません。スマホとPCの両方でTailscaleが接続中か、"
             f"PC受信ソフトが起動しているか確認してください ({type(ex).__name__}: {ex})")
+
+
+_PC_DIRECT_BUFFER = 48 * 1024 * 1024
+_PC_MIN_LIVE_CHUNK = 512 * 1024
+
+
+class _PcLiveUploader(threading.Thread):
+    """取得中の録画を、届いた分から自宅PCへ送る係。
+
+    file_path を渡すと、書き込み中のファイルを追いかけて読む(保存しながら送る)。
+    渡さなければ feed() で受け取ったデータをメモリから送る(直接送る)。
+    """
+
+    def __init__(self, link: _PcLink, root: Path, name: str, file_path: Path | None = None):
+        super().__init__(daemon=True)
+        self.link, self.root, self.name = link, root, name
+        self.file_path, self.final_path = file_path, None
+        self.direct = file_path is None
+        self.sent = 0
+        self.done = False       # PC側で内容の一致まで確認できた
+        self.cancelled = False
+        self.error: str | None = None
+        self._lock = threading.Lock()
+        self._chunks: collections.deque[bytes] = collections.deque()
+        self._base = 0          # メモリに残っているデータの先頭位置
+        self._buffered = 0
+        self._final: tuple[int, str] | None = None
+        self._abort = threading.Event()
+        self._fh = None
+        self._reopened = False
+        self._last_report = 0.0
+
+    # -- 受信側(イベントループ)から呼ぶ
+    @property
+    def buffered(self) -> int:
+        return self._buffered
+
+    def feed(self, chunk: bytes) -> None:
+        with self._lock:
+            self._chunks.append(bytes(chunk))
+            self._buffered += len(chunk)
+
+    def finish_input(self, size: int, sha256: str, final_path: Path | None) -> None:
+        with self._lock:
+            self.final_path = final_path
+            self._final = (size, sha256)
+
+    def abort(self) -> None:
+        """取得が失敗したとき用。PC側の受信途中ファイルを消して終わる."""
+        self._abort.set()
+
+    # -- 送信側(このスレッド)
+    def _read(self, offset: int, limit: int) -> bytes:
+        if self.direct:
+            with self._lock:
+                parts, position, need = [], self._base, limit
+                for chunk in self._chunks:
+                    end = position + len(chunk)
+                    if end > offset and need > 0:
+                        piece = chunk[max(0, offset - position):][:need]
+                        parts.append(piece)
+                        need -= len(piece)
+                        offset += len(piece)
+                    position = end
+                    if need <= 0:
+                        break
+                return b"".join(parts)
+        if self._fh is None:
+            for candidate in (self.file_path, self.final_path):
+                if candidate is None:
+                    continue
+                try:
+                    self._fh = open(candidate, "rb")
+                    break
+                except FileNotFoundError:
+                    continue
+            if self._fh is None:
+                return b""
+        self._fh.seek(offset)
+        data = self._fh.read(limit)
+        if not data and self.final_path is not None and not self._reopened:
+            # 保存完了時の名前変更で読めなくなる環境に備え、確定後のファイルを開き直す
+            self._reopened = True
+            self._fh.close()
+            self._fh = open(self.final_path, "rb")
+            self._fh.seek(offset)
+            data = self._fh.read(limit)
+        return data
+
+    def _ack(self, offset: int) -> None:
+        if not self.direct:
+            return
+        with self._lock:
+            while self._chunks and self._base + len(self._chunks[0]) <= offset:
+                dropped = self._chunks.popleft()
+                self._base += len(dropped)
+                self._buffered -= len(dropped)
+
+    def _wait(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and not self._abort.is_set():
+            if (self.root / _CANCEL_NAME).exists():
+                raise _PcCancelled("ユーザー操作で中断されました")
+            time.sleep(0.1)
+
+    def _report(self, force: bool = False) -> None:
+        final = self._final
+        if final is None:
+            return  # 取得中の進捗は受信側が書く
+        now = time.monotonic()
+        if force or now - self._last_report >= 0.4:
+            self._last_report = now
+            (self.root / _PROGRESS_NAME).write_text(
+                json.dumps({"written": final[0], "total": final[0], "sent": self.sent}), encoding="utf-8")
+
+    def _reset_remote(self) -> None:
+        try:
+            self.link.request("POST", "/reset", {"name": self.name}, timeout=30.0)
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except _PcCancelled:
+            self.cancelled = True
+            if self.direct or self._final is None:
+                self._reset_remote()  # スマホ側に完成したファイルが残る場合だけ、PC側の途中分を残して後で続きから送れるようにする
+        except _PcError as ex:
+            self.error = str(ex)
+            if self.direct:
+                self._reset_remote()  # 直接送信は続きから送れないので、PC側の途中ファイルを残さない
+        except Exception as ex:
+            _LOG.exception("stage=pc_live failed")
+            self.error = f"{type(ex).__name__}: {ex}"
+        finally:
+            if self._fh is not None:
+                self._fh.close()
+
+    def _run(self) -> None:
+        import http.client
+        network_errors = (OSError, http.client.HTTPException)
+        name = self.name
+        offset = 0
+        failures = 0
+        need_query = True
+        first_query = True
+        while True:
+            if self._abort.is_set():
+                self._reset_remote()
+                return
+            if (self.root / _CANCEL_NAME).exists():
+                raise _PcCancelled("ユーザー操作で中断されました")
+            final = self._final
+            data = b""
+            if not need_query:
+                if final is not None and offset >= final[0]:
+                    break
+                data = self._read(offset, _PC_CHUNK)
+                if final is None and len(data) < _PC_MIN_LIVE_CHUNK:
+                    time.sleep(0.1)  # 細切れで送ると遅いので、ある程度たまるまで待つ
+                    continue
+                if not data:
+                    raise _PcError("送信するデータをスマホ側で読み出せませんでした")
+            try:
+                if need_query:
+                    state = _pc_check(self.link.request("GET", "/status", {"name": name}, timeout=30.0))
+                    if state.get("final_size") is not None:
+                        raise _PcError(f"同じ名前のファイルがPC側に既にあります: {name}")
+                    offset = int(state.get("received") or 0)
+                    if first_query and offset:
+                        _pc_check(self.link.request("POST", "/reset", {"name": name}, timeout=30.0))
+                        offset = 0
+                    first_query = False
+                    if self.direct and offset < self._base:
+                        raise _PcError("PC側の受信済みデータが失われたため、続きから送れません")
+                    need_query = False
+                    continue
+                reply = self.link.request("PUT", "/chunk", {"name": name, "offset": offset}, body=data, timeout=180.0)
+                if reply.get("error") in ("offset_mismatch", "short_body"):
+                    need_query = True
+                    continue
+                offset = int(_pc_check(reply)["received"])
+                failures = 0
+                self.sent = offset
+                self._ack(offset)
+                self._report()
+            except network_errors as ex:
+                failures += 1
+                _LOG.warning("stage=pc_live network error attempt=%d %s", failures, type(ex).__name__)
+                if failures > _PC_MAX_RETRIES:
+                    raise _PcError(_pc_network_message(ex)) from None
+                need_query = True
+                self._wait(min(2.0 ** failures, 30.0))
+        size, sha256 = self._final
+        self._report(force=True)
+        for attempt in range(1, 4):
+            try:
+                _pc_check(self.link.request("POST", "/finish", {"name": name, "size": size, "sha256": sha256}, timeout=1800.0))
+                self.done = True
+                return
+            except network_errors as ex:
+                _LOG.warning("stage=pc_live finish network error attempt=%d %s", attempt, type(ex).__name__)
+                if attempt == 3:
+                    raise _PcError(_pc_network_message(ex)) from None
+                self._wait(5.0 * attempt)
 
 
 def pc_ping(data_dir: str, host: str, port: str, token: str) -> str:

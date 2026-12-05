@@ -45,6 +45,9 @@ class MainActivity : Activity() {
     private var currentMode = "browse"
     private var writeSidecar = true
     private var progressLabel = "受信"
+    private var saveMode = 0
+    private var deleteAfterSend = false
+    private val saveModeLabels = listOf("スマホに保存する", "保存しながら自宅PCへ送る", "保存せず自宅PCへ直接送る")
     private val progressPoll = object : Runnable {
         override fun run() {
             if (!active.get()) return
@@ -56,7 +59,9 @@ class MainActivity : Activity() {
                     val written = p.optLong("written")
                     val total = p.optLong("total")
                     val pct = if (total > 0) " (${(written * 100 / total).coerceIn(0, 100)}%)" else ""
-                    status.text = if (done) "${progressLabel}完了" else "${progressLabel}中: ${formatSize(written)}${if (total > 0) " / ${formatSize(total)}" else ""}$pct"
+                    val sentBytes = p.optLong("sent", -1)
+                    val sentText = if (sentBytes < 0) "" else " ・ PC送信済み ${if (sentBytes == 0L) "0 MB" else formatSize(sentBytes)}"
+                    status.text = if (done) "${progressLabel}完了" else "${progressLabel}中: ${formatSize(written)}${if (total > 0) " / ${formatSize(total)}" else ""}$pct$sentText"
                 }
             } catch (_: Throwable) {}
             main.postDelayed(this, 700)
@@ -101,7 +106,29 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply { addView(content) }
         val sidecar = CheckBox(this).apply { text = "番組情報を .diga.json に保存する"; isChecked = true
             setOnCheckedChangeListener { _, checked -> writeSidecar = checked } }
+        saveMode = pcPrefs().getInt("save_mode", 0).coerceIn(0, 2)
+        deleteAfterSend = pcPrefs().getBoolean("delete_after_send", false)
+        val deleteBox = CheckBox(this).apply {
+            text = "PCで一致を確認できたらスマホから削除する"; isChecked = deleteAfterSend
+            visibility = if (saveMode == 1) View.VISIBLE else View.GONE
+            setOnCheckedChangeListener { _, checked -> deleteAfterSend = checked; pcPrefs().edit().putBoolean("delete_after_send", checked).apply() }
+        }
+        val modeSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, saveModeLabels)
+            setSelection(saveMode)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    saveMode = position; pcPrefs().edit().putInt("save_mode", position).apply()
+                    deleteBox.visibility = if (position == 1) View.VISIBLE else View.GONE
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+        }
+        val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        modeRow.addView(TextView(this).apply { text = "取得方法: "; textSize = 13f })
+        modeRow.addView(modeSpinner, LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(title); root.addView(status); root.addView(top); root.addView(nav); root.addView(sidecar)
+        root.addView(modeRow); root.addView(deleteBox)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bottom.addView(actionButton("選択をリストへ") { addSelectedToQueue() })
@@ -234,6 +261,13 @@ class MainActivity : Activity() {
         if (active.get()) return
         if (saveQueue.isEmpty()) { setStatus("保存リストが空です"); return }
         if (!File(dataDir, "pydtcpip/credentials.env").isFile) { setStatus("先に資格情報ファイルを読み込んでください"); return }
+        val mode = saveMode
+        val pcMode = when (mode) { 1 -> "tee"; 2 -> "direct"; else -> "" }
+        val pcHost = pcPrefs().getString("host", "") ?: ""
+        val pcPort = pcPrefs().getString("port", "8765") ?: "8765"
+        val pcToken = pcPrefs().getString("token", "") ?: ""
+        val pcDelete = deleteAfterSend
+        if (mode != 0 && (pcHost.isBlank() || pcToken.isBlank())) { setStatus("先に「PC設定」で自宅PCのアドレスと合言葉を設定してください"); return }
         active.set(true)
         progressLabel = "受信"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -243,6 +277,7 @@ class MainActivity : Activity() {
         worker.execute {
             var success = 0
             val failed = ArrayList<String>()
+            val notes = ArrayList<String>()
             for ((idx, item) in saveQueue.toList().withIndex()) {
                 val safeTitle = item.optString("title", "recording").replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").take(70).ifBlank { "recording" }
                 val stamp = System.currentTimeMillis()
@@ -250,9 +285,15 @@ class MainActivity : Activity() {
                 main.post { setStatus("取得中 ${idx+1}/${saveQueue.size}: ${item.optString("title")}") }
                 try {
                     val raw = python.getModule("android_api").callAttr("save", dataDir.absolutePath,
-                        item.optString("location"), item.optString("id"), dest.absolutePath, writeSidecar).toString()
+                        item.optString("location"), item.optString("id"), dest.absolutePath, writeSidecar,
+                        pcMode, pcHost, pcPort, pcToken, pcDelete).toString()
                     val result = JSONObject(raw)
-                    if (result.optBoolean("ok")) success++ else failed.add("${item.optString("title")}: ${result.optJSONObject("error")?.optString("message")}")
+                    if (result.optBoolean("ok")) {
+                        success++
+                        val pc = result.optJSONObject("pc")
+                        if (pc != null && !pc.optBoolean("sent")) notes.add("${item.optString("title")}: スマホには保存しましたが、自宅PCへは送れていません（${pc.optString("message")}）")
+                        else if (pc != null && pc.optString("message").isNotEmpty()) notes.add("${item.optString("title")}: ${pc.optString("message")}")
+                    } else failed.add("${item.optString("title")}: ${result.optJSONObject("error")?.optString("message")}")
                 } catch (t: Throwable) { failed.add("${item.optString("title")}: ${t.message}") }
             }
             active.set(false)
@@ -262,10 +303,26 @@ class MainActivity : Activity() {
             main.post {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 saveQueue.clear()
-                setStatus("取得終了: 成功 ${success} 件 / 失敗 ${failed.size} 件。保存先: ${recordingsDir.absolutePath}")
-                content.removeAllViews()
-                content.addView(TextView(this).apply { text = if (failed.isEmpty()) "すべての取得が完了しました。" else "失敗した番組:\n" + failed.joinToString("\n"); textSize = 14f })
-                scanSaved()
+                val where = when (mode) {
+                    2 -> "保存先: 自宅PC"
+                    1 -> if (pcDelete) "保存先: 自宅PC" else "保存先: 自宅PC とスマホ"
+                    else -> "保存先: ${recordingsDir.absolutePath}"
+                }
+                val summary = "取得終了: 成功 ${success} 件 / 失敗 ${failed.size} 件" + (if (notes.isEmpty()) "" else " / 要確認 ${notes.size} 件") + "。$where"
+                if (failed.isEmpty() && notes.isEmpty()) {
+                    if (mode == 2) {
+                        content.removeAllViews()
+                        content.addView(TextView(this).apply { text = "すべて自宅PCに届き、内容の一致も確認できました。スマホには保存していません。"; textSize = 14f })
+                        setStatus(summary)
+                    } else scanSaved { setStatus(summary) }
+                } else {
+                    val lines = ArrayList<String>()
+                    if (failed.isNotEmpty()) lines.add("失敗した番組:\n" + failed.joinToString("\n"))
+                    if (notes.isNotEmpty()) lines.add("要確認（「保存済み」から送り直せます）:\n" + notes.joinToString("\n"))
+                    content.removeAllViews()
+                    content.addView(TextView(this).apply { text = lines.joinToString("\n\n"); textSize = 14f; setTextIsSelectable(true) })
+                    setStatus(summary)
+                }
             }
         }
     }
@@ -277,7 +334,7 @@ class MainActivity : Activity() {
         } catch (t: Throwable) { setStatus("中断要求に失敗: ${t.message}") }
     }
 
-    private fun scanSaved() {
+    private fun scanSaved(after: (() -> Unit)? = null) {
         setStatus("保存済み録画を確認しています…")
         runPython("scan_saved", dataDir.absolutePath, recordingsDir.absolutePath) { raw ->
             val r = JSONObject(raw)
@@ -297,6 +354,7 @@ class MainActivity : Activity() {
                 content.addView(row)
             }
             setStatus("保存済み: ${savedRows.length()} 件")
+            after?.invoke()
         }
     }
 
