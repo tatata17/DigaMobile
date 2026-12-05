@@ -156,11 +156,19 @@ object TransferState {
                         val written = p.optLong("written"); val total = p.optLong("total"); val sent = p.optLong("sent", -1)
                         val receiving = !(total > 0 && written >= total && sent >= 0)
                         if (p.optBoolean("done")) { progressText = "仕上げをしています…"; progressPercent = 100 }
+                        else if (receiving && this@TransferState.upload && total > 0 && written >= total) {
+                            // 送り終わったあと、PCが録画を読み直して照合している間(数分かかることがある)
+                            progressPercent = -1
+                            progressText = "送信は終わりました。PC側で内容を確認しています…（数分かかることがあります）"
+                        }
                         else if (receiving) {
                             progressPercent = if (total > 0) (written * 100 / total).toInt().coerceIn(0, 100) else -1
                             progressText = "${this@TransferState.label}中 ${formatSize(written)}" +
                                 (if (total > 0) " / ${formatSize(total)}（${progressPercent}%）" else "") +
                                 (if (sent >= 0) " ・ PC送信済み ${if (sent == 0L) "0 MB" else formatSize(sent)}" else "")
+                        } else if (sent >= total) {
+                            progressPercent = -1
+                            progressText = "送信は終わりました。PC側で内容を確認しています…（数分かかることがあります）"
                         } else {
                             progressPercent = (sent * 100 / total).toInt().coerceIn(0, 100)
                             progressText = "受信完了。残りをPCへ送信中 ${formatSize(sent)} / ${formatSize(total)}（${progressPercent}%）"
@@ -1433,7 +1441,8 @@ class MainActivity : Activity() {
                         val r = JSONObject(raw)
                         if (!r.optBoolean("ok")) show(r.optJSONObject("error")?.optString("message") ?: raw, cBad)
                         else if (!r.optBoolean("folder_ok")) show("PCには接続できましたが、保存先フォルダが見つかりません。外付けHDDの接続か、PC受信ソフトの保存先を確認してください。\n保存先: ${r.optString("folder")}", cWarn)
-                        else show("PCに接続できました。\n保存先: ${r.optString("folder")}\n空き容量: ${formatSize(r.optLong("free"))}", cGood)
+                        else show("PCに接続できました。\n保存先: ${r.optString("folder")}\n空き容量: ${formatSize(r.optLong("free"))}" +
+                            (if (r.optString("version").isNotEmpty()) "\nPC受信ソフトの版: ${r.optString("version")}" else ""), cGood)
                     }
                 }
             ), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })

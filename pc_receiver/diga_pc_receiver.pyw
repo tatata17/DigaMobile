@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import importlib
+import io
 import json
 import os
 import secrets
@@ -20,11 +21,17 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 APP_TITLE = "録画便 PC受信"
+APP_VERSION = "dev"   # 公開するときに、GitHub Actions が版番号(例: 0.6.2)に書き換える
+UPDATE_API = "https://api.github.com/repos/tatata17/Rokuga-Bin/releases/latest"
+UPDATE_ASSET = "Rokuga-Bin-PC.zip"
+UPDATE_FILES = ("diga_pc_receiver.pyw", "rokuga_core.py", "README.md", "requirements.txt")
 DEFAULT_PORT = 8765
 MAX_CHUNK = 64 * 1024 * 1024
 MAX_CONNECTIONS = 8
@@ -111,6 +118,7 @@ class Receiver:
         self.config = config
         self.log = log or (lambda message: None)
         self.lock = threading.Lock()
+        self.last_activity = 0.0    # 最後に録画のデータを受け取った時刻(更新してよいかの判断に使う)
 
     # -- 保存先
     def folder(self) -> Path:
@@ -128,7 +136,7 @@ class Receiver:
     def ping(self) -> dict:
         try:
             folder = self.folder()
-            return {"ok": True, "folder_ok": True, "folder": str(folder), "free": shutil.disk_usage(folder).free}
+            return {"ok": True, "folder_ok": True, "folder": str(folder), "free": shutil.disk_usage(folder).free, "version": APP_VERSION}
         except ReceiverError as ex:
             return {"ok": True, "folder_ok": False, "folder": str(self.config.get("folder") or ""), "free": 0,
                     "message": ex.message}
@@ -154,6 +162,7 @@ class Receiver:
         folder = self.folder()
         name = safe_name(name)
         part = folder / (name + PART_SUFFIX)
+        self.last_activity = time.time()
         with self.lock:
             current = part.stat().st_size if part.is_file() else 0
             if offset != current:
@@ -218,6 +227,89 @@ def _drain(stream, length: int) -> None:
 
 
 # ---------------------------------------------------------------- HTTPサーバー
+
+# ---------------------------------------------------------------- このソフト自身の更新(GitHubの公開版から)
+
+class UpdateError(Exception):
+    pass
+
+
+def version_numbers(text: str) -> tuple[int, int, int]:
+    digits = "".join(c if c.isdigit() else " " for c in str(text)).split()[:3]
+    numbers = [int(d) for d in digits] + [0, 0, 0]
+    return numbers[0], numbers[1], numbers[2]
+
+
+def is_newer(candidate: str, current: str) -> bool:
+    return version_numbers(candidate) > version_numbers(current)
+
+
+def _http_get(url: str, limit: int, accept: str = "application/octet-stream") -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "Rokuga-Bin-PC", "Accept": accept})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise UpdateError("ダウンロードしたファイルが大きすぎます")
+    return data
+
+
+def find_update(fetch=_http_get, current: str = "") -> dict:
+    """公開中の最新版を調べる。戻り値は {"newer", "tag", "url", "notes"}."""
+    current = current or APP_VERSION
+    release = json.loads(fetch(UPDATE_API, 2 * 1024 * 1024, "application/vnd.github+json").decode("utf-8"))
+    tag = str(release.get("tag_name") or "")
+    url = ""
+    for asset in release.get("assets") or []:
+        if asset.get("name") == UPDATE_ASSET:   # 名前で1つに決める
+            url = str(asset.get("browser_download_url") or "")
+    return {"newer": bool(tag) and is_newer(tag, current), "tag": tag, "url": url, "notes": str(release.get("body") or "")[:2000]}
+
+
+def apply_update(data: bytes, script_path: Path) -> list[str]:
+    """ダウンロードしたzipの中身を確かめてから、このソフトのファイルを入れ替える。
+
+    確かめるのは、zipとして読めること、本体が入っていること、Pythonとして読めること。
+    だめなら何も書き換えない。設定ファイルや鍵には触らない。入れ替える前の本体は .bak に残す。
+    """
+    folder = script_path.parent
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise UpdateError("ダウンロードしたファイルが壊れています") from None
+    contents: dict[str, bytes] = {}
+    for member in archive.infolist():
+        name = member.filename.replace("\\", "/").rsplit("/", 1)[-1]   # フォルダ部分は捨て、決まった名前だけを使う
+        if member.is_dir() or name not in UPDATE_FILES or name in contents:
+            continue
+        if member.file_size > 5 * 1024 * 1024:
+            raise UpdateError("更新ファイルの大きさが不自然です")
+        contents[name] = archive.read(member)
+    main_name = UPDATE_FILES[0]
+    if main_name not in contents:
+        raise UpdateError("更新ファイルに本体が入っていません")
+    for name in (main_name, "rokuga_core.py"):
+        if name in contents:
+            try:
+                source = contents[name].decode("utf-8")
+                compile(source, name, "exec")
+            except (UnicodeDecodeError, SyntaxError, ValueError):
+                raise UpdateError(f"更新ファイル({name})を読み込めません") from None
+    if "APP_VERSION" not in contents[main_name].decode("utf-8"):
+        raise UpdateError("更新ファイルが、このソフトのものではないようです")
+    targets = {name: (script_path if name == main_name else folder / name) for name in contents}
+    for name, target in targets.items():      # まず全部を一時ファイルに書き、そろってから入れ替える
+        target.with_name(target.name + ".new").write_bytes(contents[name])
+    if script_path.is_file():
+        shutil.copyfile(script_path, script_path.with_name(script_path.name + ".bak"))
+    for name, target in targets.items():
+        os.replace(target.with_name(target.name + ".new"), target)
+    return sorted(targets)
+
+
+def is_dev_checkout(script_path: Path) -> bool:
+    """開発用のフォルダ(リポジトリ)から起動しているか。そこでは自動更新でファイルを書き換えない."""
+    return (script_path.parent.parent / "app" / "src" / "main" / "python" / "android_api.py").is_file()
+
 
 # ---------------------------------------------------------------- 取得係(スマホの指示で、このPCがレコーダーから取得する)
 
@@ -607,7 +699,7 @@ def run_gui(config: dict) -> None:
 
     root = tk.Tk()
     root.title(APP_TITLE)
-    root.geometry("660x600")
+    root.geometry("680x640")
     frame = ttk.Frame(root, padding=12)
     frame.pack(fill="both", expand=True)
     frame.columnconfigure(1, weight=1)
@@ -620,6 +712,8 @@ def run_gui(config: dict) -> None:
     server_var = tk.StringVar()
     listen_all_var = tk.BooleanVar(value=config["listen"] == "all")
     agent_var = tk.StringVar(value="取得係: 読み込み中…")
+    update_var = tk.StringVar(value=f"版: {APP_VERSION}")
+    script_path = Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0] else __file__))
 
     ttk.Label(frame, text="スマホのアプリの「PC設定」に、下の3つを入力してください。").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
     ttk.Label(frame, text="PCのアドレス").grid(row=1, column=0, sticky="w")
@@ -637,9 +731,10 @@ def run_gui(config: dict) -> None:
     ttk.Label(frame, textvariable=server_var, wraplength=580).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
     ttk.Separator(frame).grid(row=9, column=0, columnspan=3, sticky="ew", pady=8)
     ttk.Label(frame, textvariable=agent_var, wraplength=480, justify="left").grid(row=10, column=0, columnspan=2, sticky="w")
+    ttk.Label(frame, textvariable=update_var, wraplength=480, justify="left").grid(row=11, column=0, columnspan=2, sticky="w", pady=(8, 0))
     log_box = tk.Text(frame, height=10, state="disabled")
-    log_box.grid(row=11, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
-    frame.rowconfigure(11, weight=1)
+    log_box.grid(row=12, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+    frame.rowconfigure(12, weight=1)
 
     def start_server() -> None:
         try:
@@ -702,6 +797,70 @@ def run_gui(config: dict) -> None:
             messagebox.showerror(APP_TITLE, (result.get("error") or {}).get("message") or "鍵を読み込めませんでした。")
         refresh()
 
+    def busy_now() -> bool:
+        return (agent.thread is not None and agent.thread.is_alive()) or time.time() - receiver.last_activity < 60
+
+    def check_update() -> None:
+        """最新版を調べ、あれば確認のうえで入れ替えて、このソフトを起動し直す."""
+        if is_dev_checkout(script_path):
+            messagebox.showinfo(APP_TITLE, "開発用のフォルダから起動しているため、自動更新は行いません。")
+            return
+        update_var.set(f"版: {APP_VERSION} / 最新版を確認しています…")
+        update_button.state(["disabled"])
+
+        def finish(text: str) -> None:
+            update_var.set(text)
+            update_button.state(["!disabled"])
+
+        def work() -> None:
+            try:
+                found = find_update()
+            except Exception as ex:
+                message = f"版: {APP_VERSION} / 確認できませんでした({type(ex).__name__})。インターネット接続を確認してください。"
+                root.after(0, lambda: finish(message))
+                return
+            root.after(0, lambda: decide(found))
+
+        def decide(found: dict) -> None:
+            if not found["newer"]:
+                finish(f"版: {APP_VERSION} / 最新の版です(公開中の最新: {found['tag'] or '不明'})。")
+                return
+            if not found["url"]:
+                finish(f"版: {APP_VERSION} / 新しい版 {found['tag']} がありますが、PC用のファイルが添付されていません。")
+                return
+            if busy_now():
+                finish(f"版: {APP_VERSION} / 新しい版 {found['tag']} があります。受信中・取得中は更新できないので、終わってからもう一度押してください。")
+                return
+            if not messagebox.askyesno(APP_TITLE, f"新しい版 {found['tag']} があります。更新して、このソフトを起動し直しますか?\n\n設定・合言葉・鍵はそのまま残ります。"):
+                finish(f"版: {APP_VERSION} / 新しい版 {found['tag']} があります(更新していません)。")
+                return
+            update_var.set(f"版: {APP_VERSION} / {found['tag']} をダウンロードしています…")
+            threading.Thread(target=lambda: install(found), daemon=True).start()
+
+        def install(found: dict) -> None:
+            try:
+                written = apply_update(_http_get(found["url"], 20 * 1024 * 1024), script_path)
+            except UpdateError as ex:
+                message = f"版: {APP_VERSION} / 更新できませんでした: {ex}"
+                root.after(0, lambda: finish(message))
+                return
+            except Exception as ex:
+                message = f"版: {APP_VERSION} / 更新できませんでした({type(ex).__name__})。"
+                root.after(0, lambda: finish(message))
+                return
+            root.after(0, lambda: restart(found, written))
+
+        def restart(found: dict, written: list) -> None:
+            messagebox.showinfo(APP_TITLE, f"{found['tag']} に更新しました({len(written)} 個のファイル)。起動し直します。")
+            server.stop()
+            try:
+                subprocess.Popen([sys.executable, str(script_path), *sys.argv[1:]], close_fds=True)
+            except OSError:
+                messagebox.showwarning(APP_TITLE, "自動では起動し直せませんでした。このソフトをもう一度起動してください。")
+            root.destroy()
+
+        threading.Thread(target=work, daemon=True).start()
+
     def refresh() -> None:
         if agent.core is None:
             agent_var.set("取得係(外出先からこのPCに取得させる機能): 使えません。" + agent.reason)
@@ -742,6 +901,8 @@ def run_gui(config: dict) -> None:
     ttk.Button(frame, text="参照…", command=choose_folder).grid(row=5, column=2, sticky="e")
     ttk.Button(frame, text="適用", command=apply_settings).grid(row=6, column=2, sticky="e")
     ttk.Button(frame, text="鍵を読み込む…", command=load_key).grid(row=10, column=2, sticky="e")
+    update_button = ttk.Button(frame, text="アップデートを確認", command=check_update)
+    update_button.grid(row=11, column=2, sticky="e", pady=(8, 0))
 
     start_server()
     refresh()

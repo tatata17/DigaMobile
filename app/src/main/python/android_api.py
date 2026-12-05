@@ -1098,7 +1098,7 @@ def pc_ping(data_dir: str, host: str, port: str, token: str) -> str:
         link = _PcLink(host, port, token)
         state = _pc_check(link.request("GET", "/ping", {}, timeout=15.0))
         return _result(True, folder_ok=bool(state.get("folder_ok")), folder=state.get("folder", ""),
-                       free=state.get("free", 0), message=state.get("message", ""))
+                       free=state.get("free", 0), message=state.get("message", ""), version=state.get("version", ""))
     except (OSError, http.client.HTTPException) as ex:
         _LOG.warning("stage=pc_ping network error %s", type(ex).__name__)
         return _result(False, error={"type": "接続エラー", "message": _pc_network_message(ex), "traceback": ""})

@@ -125,10 +125,19 @@ jobs:
           sha256sum "$NAME"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
       - name: Package the PC software
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           # 受信ソフト本体と、自宅PC経由の取得に使う処理(アプリと同じもの)をまとめる
           mkdir -p pc_package/Rokuga-Bin-PC
           cp pc_receiver/diga_pc_receiver.pyw pc_package/Rokuga-Bin-PC/
+          if [ -n "$VERSION" ]; then
+            # 公開する本体に版番号を書き込む(PC受信ソフトの「アップデートを確認」が、これと最新版を比べる)
+            sed -i "s/^APP_VERSION = \"dev\".*/APP_VERSION = \"$VERSION\"/" pc_package/Rokuga-Bin-PC/diga_pc_receiver.pyw
+            grep -q "^APP_VERSION = \"$VERSION\"" pc_package/Rokuga-Bin-PC/diga_pc_receiver.pyw || { echo "::error::PC受信ソフトに版番号を書き込めませんでした"; exit 1; }
+          fi
+          grep "^APP_VERSION" pc_package/Rokuga-Bin-PC/diga_pc_receiver.pyw
+          python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())" pc_package/Rokuga-Bin-PC/diga_pc_receiver.pyw
           cp app/src/main/python/android_api.py pc_package/Rokuga-Bin-PC/rokuga_core.py
           cp pc_receiver/README.md pc_package/Rokuga-Bin-PC/README.md
           printf 'pydtcpip==1.0.3\n' > pc_package/Rokuga-Bin-PC/requirements.txt
@@ -140,7 +149,7 @@ jobs:
           path: |
             ${{ steps.apk.outputs.name }}
             Rokuga-Bin-PC.zip
-            pc_receiver/diga_pc_receiver.pyw
+            pc_package/Rokuga-Bin-PC/diga_pc_receiver.pyw
 
   release:
     name: Publish release

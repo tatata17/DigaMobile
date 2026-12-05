@@ -167,5 +167,40 @@ def bad():
 t0 = time.time(); ths = [threading.Thread(target=bad) for _ in range(3)]; [t.start() for t in ths]; [t.join() for t in ths]
 check("wrong token: parallel guesses are answered one per second", time.time() - t0 >= 2.8, time.time() - t0)
 srv.stop()
+
+# ---- このソフト自身の更新
+import io, zipfile
+check("version compare", rm.is_newer("v0.6.2", "0.6.1") and rm.is_newer("v0.10.0", "0.9.9") and not rm.is_newer("v0.6.1", "0.6.1") and not rm.is_newer("v0.6.0", "0.6.1") and rm.is_newer("v0.0.1", "dev"))
+def fake_fetch(assets, tag="v9.9.9"):
+    return lambda url, limit, accept="": json.dumps({"tag_name": tag, "body": "notes", "assets": assets}).encode()
+good_assets = [{"name": "Rokuga-Bin-9.9.9.apk", "browser_download_url": "https://x/apk"}, {"name": "Rokuga-Bin-PC.zip", "browser_download_url": "https://x/pc.zip"}, {"name": "diga_pc_receiver.pyw", "browser_download_url": "https://x/pyw"}]
+u = rm.find_update(fake_fetch(good_assets), current="0.6.1"); check("update check: newer release found, PC zip chosen by name", u["newer"] and u["tag"] == "v9.9.9" and u["url"] == "https://x/pc.zip", u)
+u = rm.find_update(fake_fetch(good_assets, tag="v0.6.1"), current="0.6.1"); check("update check: same version is not offered", not u["newer"])
+u = rm.find_update(fake_fetch(good_assets[:1]), current="0.6.1"); check("update check: release without the PC zip has no url", u["newer"] and u["url"] == "")
+def make_zip(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, text in files.items(): z.writestr(name, text)
+    return buf.getvalue()
+inst = WORK / "installed"; inst.mkdir(); script = inst / "diga_pc_receiver.pyw"
+script.write_text('APP_VERSION = "0.6.1"\nprint("old")\n', encoding="utf-8"); (inst / "diga_pc_receiver.json").write_text('{"token": "keepme"}', encoding="utf-8")
+(inst / "rokuga_data").mkdir(); (inst / "rokuga_data" / "key").write_text("secret", encoding="utf-8")
+new_main = 'APP_VERSION = "9.9.9"\nprint("new")\n'
+written = rm.apply_update(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": new_main, "Rokuga-Bin-PC/rokuga_core.py": "x = 1\n", "Rokuga-Bin-PC/README.md": "readme", "Rokuga-Bin-PC/requirements.txt": "pydtcpip\n", "Rokuga-Bin-PC/extra.exe": "nope", "../../evil.py": "nope"}), script)
+check("update: files replaced", written == ["README.md", "diga_pc_receiver.pyw", "requirements.txt", "rokuga_core.py"] and script.read_text(encoding="utf-8") == new_main and (inst / "rokuga_core.py").read_text() == "x = 1\n", written)
+check("update: old program kept as .bak, settings and key untouched", 'print("old")' in (inst / "diga_pc_receiver.pyw.bak").read_text(encoding="utf-8") and (inst / "diga_pc_receiver.json").read_text(encoding="utf-8") == '{"token": "keepme"}' and (inst / "rokuga_data" / "key").read_text(encoding="utf-8") == "secret")
+check("update: unexpected files and paths outside the folder are ignored", not (inst / "extra.exe").exists() and not (WORK / "evil.py").exists() and not (WORK.parent / "evil.py").exists() and not list(inst.glob("*.new")))
+def refused(data, label):
+    before = {p.name: p.read_bytes() for p in inst.iterdir() if p.is_file()}
+    try: rm.apply_update(data, script); raised = False
+    except rm.UpdateError: raised = True
+    check("update refused, nothing changed: " + label, raised and before == {p.name: p.read_bytes() for p in inst.iterdir() if p.is_file()})
+refused(b"this is not a zip", "not a zip")
+refused(make_zip({"Rokuga-Bin-PC/README.md": "only readme"}), "program missing")
+refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": 'APP_VERSION = "9"\ndef broken(:\n'}), "program does not parse")
+refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": 'print("some other program")\n'}), "not this software")
+refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": new_main, "Rokuga-Bin-PC/rokuga_core.py": "def broken(:\n"}), "core does not parse")
+check("update: development checkout is recognised (no self-update there)", rm.is_dev_checkout(REPO / "pc_receiver" / "diga_pc_receiver.pyw") and not rm.is_dev_checkout(script))
+r = rm.Receiver({"folder": str(DEST), "port": 1, "token": "t", "listen": "all"}).ping(); check("ping reports the software version", r.get("version") == rm.APP_VERSION, r)
 shutil.rmtree(WORK, ignore_errors=True)
 print("ALL PASS" if ok else "SOME FAILED"); sys.exit(0 if ok else 1)
