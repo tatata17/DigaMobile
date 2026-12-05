@@ -163,7 +163,7 @@ object TransferState {
                                 (if (sent >= 0) " ・ PC送信済み ${if (sent == 0L) "0 MB" else formatSize(sent)}" else "")
                         } else {
                             progressPercent = (sent * 100 / total).toInt().coerceIn(0, 100)
-                            progressText = "受信完了。残りを自宅PCへ送信中 ${formatSize(sent)} / ${formatSize(total)}（${progressPercent}%）"
+                            progressText = "受信完了。残りをPCへ送信中 ${formatSize(sent)} / ${formatSize(total)}（${progressPercent}%）"
                         }
                     }
                 } catch (_: Throwable) {}
@@ -259,10 +259,10 @@ class MainActivity : Activity() {
     private val cBad = 0xFFC62828.toInt()
     private val cWarn = 0xFF9A6200.toInt()
 
-    private val saveModeTitles = listOf("スマホに保存する", "保存しながら自宅PCへ送る", "保存せず自宅PCへ直接送る")
+    private val saveModeTitles = listOf("スマホに保存する", "保存しながらPCへ送る", "保存せずPCへ直接送る")
     private val saveModeNotes = listOf(
-        "取得した録画をスマホの中に置きます。あとから自宅PCへ送れます。",
-        "スマホに書き込みながら、書けた分から自宅PCへ送ります。",
+        "取得した録画をスマホの中に置きます。あとからPCへ送れます。",
+        "スマホに書き込みながら、書けた分からPCへ送ります。",
         "スマホの空き容量を使いません。回線が遅いと取得も遅くなります。"
     )
 
@@ -737,7 +737,7 @@ class MainActivity : Activity() {
     }
 
     private fun discoverViaPc() {
-        if (!pcConfigured()) { setStatus("先に「設定」で自宅PCのアドレスと合言葉を入力してください"); return }
+        if (!pcConfigured()) { setStatus("先に「設定」でPCのアドレスと合言葉を入力してください"); return }
         setStatus("自宅PCに問い合わせています…")
         pcCall("GET", "/agent/info", null) { info ->
             if (!info.optBoolean("ok")) { setStatus(errorText(info)); return@pcCall }
@@ -928,7 +928,7 @@ class MainActivity : Activity() {
         val pcToken = prefs().getString("token", "") ?: ""
         val pcDelete = deleteAfterSend
         val sidecar = writeSidecar
-        if (mode != 0 && (pcHost.isBlank() || pcToken.isBlank())) { setStatus("先に「設定」で自宅PCのアドレスと合言葉を入力してください"); return }
+        if (mode != 0 && (pcHost.isBlank() || pcToken.isBlank())) { setStatus("先に「設定」でPCのアドレスと合言葉を入力してください"); return }
         val tree = if (mode != 2) treeUri() else null
         val resolver = applicationContext.contentResolver
         if (!spaceChecked && mode != 2 && tree == null) {
@@ -941,7 +941,7 @@ class MainActivity : Activity() {
                 AlertDialog.Builder(this)
                     .setTitle("スマホの空き容量が足りない可能性があります")
                     .setMessage("必要な目安: 約${formatSize(withMargin)}（余裕を含む）\nスマホの空き: ${formatSize(free)}\n\n" +
-                        (if (mode == 1 && pcDelete) "1本ごとに自宅PCへ送って削除する設定なので、いちばん大きい1本ぶんで計算しています。" else "保存リスト全体の合計で計算しています。") +
+                        (if (mode == 1 && pcDelete) "1本ごとにPCへ送って削除する設定なので、いちばん大きい1本ぶんで計算しています。" else "保存リスト全体の合計で計算しています。") +
                         "\n足りなくなった録画は、取得の前に止まります。")
                     .setPositiveButton("それでも始める") { _, _ -> startQueueSave(true) }
                     .setNegativeButton("やめる", null)
@@ -1007,13 +1007,13 @@ class MainActivity : Activity() {
                     if (r.optBoolean("ok")) {
                         val pc = r.optJSONObject("pc")
                         if (pc == null) { state = "done"; message = "${place}に保存しました" }
-                        else if (!pc.optBoolean("sent")) { state = "note"; message = "${place}には保存しましたが、自宅PCへは送れていません（${pc.optString("message")}）。「保存済み」から送り直せます" }
+                        else if (!pc.optBoolean("sent")) { state = "note"; message = "${place}には保存しましたが、PCへは送れていません（${pc.optString("message")}）。「保存済み」から送り直せます" }
                         else {
                             state = "done"
                             message = when {
-                                mode == 2 -> "自宅PCに保存しました（スマホには保存していません）"
-                                pc.optBoolean("deleted") || removedHere -> "自宅PCに保存し、${place}からは削除しました"
-                                else -> "自宅PCと${place}に保存しました"
+                                mode == 2 -> "PCに保存しました（スマホには保存していません）"
+                                pc.optBoolean("deleted") || removedHere -> "PCに保存し、${place}からは削除しました"
+                                else -> "PCと${place}に保存しました"
                             } + (if (pc.optString("message").isNotEmpty()) "／${pc.optString("message")}" else "")
                         }
                     } else {
@@ -1085,7 +1085,7 @@ class MainActivity : Activity() {
             for (i in 0 until jobItems.length()) {
                 val item = jobItems.getJSONObject(i)
                 val name = item.optString("name")
-                // 終わった録画は、スマホ側の記録(CSVや「自宅PCへ送った記録」)にも残す
+                // 終わった録画は、スマホ側の記録(CSVや「PCへ送った記録」)にも残す
                 if (item.optString("state") == "done" && name.isNotEmpty() && pcNoted.add(name)) runPython("history_note", dataDir.absolutePath, item.toString()) { savedLoaded = false }
             }
             if (before != r.toString() && tab == "queue") renderPage("queue")
@@ -1210,7 +1210,7 @@ class MainActivity : Activity() {
         note("合計 ${if (rows.isEmpty()) "0 MB" else formatSize(rows.sumOf { it.optLong("size") })}" + (if (tree == null) " ／ スマホの空き ${formatSize(recordingsDir.usableSpace)}" else ""))
         if (rows.isEmpty()) note("録画はありません。")
         else {
-            val all = primaryButton("すべて自宅PCへ送る") { sendToPc(rows) }
+            val all = primaryButton("すべてPCへ送る") { sendToPc(rows) }
             setEnabledLook(all, !busy)
             addBlock(all, 8)
             val sentOnes = rows.filter { it.optBoolean("pc_sent") }
@@ -1229,7 +1229,7 @@ class MainActivity : Activity() {
                 addView(top)
                 addView(label("${shortDate(item.optString("date"))}  ${formatSize(item.optLong("size"))}", 12f, cSub))
                 addView(label(item.optString("name"), 11f, cSub))
-                val send = secondaryButton("自宅PCへ送る") { sendToPc(listOf(item)) }
+                val send = secondaryButton("PCへ送る") { sendToPc(listOf(item)) }
                 setEnabledLook(send, !busy)
                 // 選んだ保存先フォルダにある録画は、もう見える場所にあるので「書き出す」は出さない
                 val inFolder = item.optString("uri").isNotEmpty()
@@ -1241,7 +1241,7 @@ class MainActivity : Activity() {
                 })
             }, 8)
         }
-        heading("自宅PCへ送った記録（${sentRows.length()} 件）")
+        heading("PCへ送った記録（${sentRows.length()} 件）")
         note("スマホには残っていない録画です。")
         for (i in 0 until sentRows.length()) {
             val item = sentRows.getJSONObject(i)
@@ -1262,7 +1262,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("削除しますか？")
             .setMessage("$what（合計 ${formatSize(items.sumOf { it.optLong("size") })}）を削除します。元には戻せません。" +
-                (if (unsent > 0) "\n\nこのうち ${unsent} 件は、自宅PCへ送った記録がありません。" else "\n\n自宅PCへ送った記録のある録画です。"))
+                (if (unsent > 0) "\n\nこのうち ${unsent} 件は、PCへ送った記録がありません。" else "\n\nPCへ送った記録のある録画です。"))
             .setPositiveButton("削除する") { _, _ ->
                 val paths = JSONArray(); items.filter { it.optString("uri").isEmpty() }.forEach { paths.put(it.optString("path")) }
                 val inFolder = items.filter { it.optString("uri").isNotEmpty() }
@@ -1300,14 +1300,14 @@ class MainActivity : Activity() {
         val host = prefs().getString("host", "") ?: ""
         val port = prefs().getString("port", "8765") ?: "8765"
         val token = prefs().getString("token", "") ?: ""
-        if (host.isBlank() || token.isBlank()) { setStatus("先に「設定」で自宅PCのアドレスと合言葉を入力してください"); return }
+        if (host.isBlank() || token.isBlank()) { setStatus("先に「設定」でPCのアドレスと合言葉を入力してください"); return }
         if (items.isEmpty()) return
         val app = applicationContext
         val dataPath = dataDir.absolutePath
         val py = python
         val resolver = applicationContext.contentResolver
         val infoDocs = HashMap(safDocs)
-        TransferState.begin(app, dataDir, "送信", true, "自宅PCへ送信を始めます（${items.size} 件）")
+        TransferState.begin(app, dataDir, "送信", true, "PCへ送信を始めます（${items.size} 件）")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         showProgress(); showTab("saved")
         TransferState.worker.execute {
@@ -1316,7 +1316,7 @@ class MainActivity : Activity() {
             for ((idx, item) in items.withIndex()) {
                 if (TransferState.cancelRequested.get()) { stopped = true; break }
                 main.post {
-                    TransferState.headline = "自宅PCへ送信中 ${idx + 1}/${items.size}: ${item.optString("title")}"
+                    TransferState.headline = "PCへ送信中 ${idx + 1}/${items.size}: ${item.optString("title")}"
                     TransferState.progressText = "準備しています…"; TransferState.progressPercent = -1
                     TransferState.current?.showProgress()
                 }
@@ -1407,7 +1407,7 @@ class MainActivity : Activity() {
             })
         }, 8)
 
-        heading("自宅PC")
+        heading("送り先のPC")
         fun field(hint: String, value: String, type: Int) = EditText(this).apply {
             this.hint = hint; setText(value); inputType = type; setSingleLine(true); textSize = 15f
         }
@@ -1428,12 +1428,12 @@ class MainActivity : Activity() {
             addView(buttonRow(
                 secondaryButton("保存") { store(); show("保存しました。", cGood) },
                 primaryButton("保存して接続テスト") {
-                    store(); show("自宅PCに接続しています…", cSub)
+                    store(); show("PCに接続しています…", cSub)
                     runPython("pc_ping", dataDir.absolutePath, host.text.toString().trim(), port.text.toString().trim(), token.text.toString().trim()) { raw ->
                         val r = JSONObject(raw)
                         if (!r.optBoolean("ok")) show(r.optJSONObject("error")?.optString("message") ?: raw, cBad)
                         else if (!r.optBoolean("folder_ok")) show("PCには接続できましたが、保存先フォルダが見つかりません。外付けHDDの接続か、PC受信ソフトの保存先を確認してください。\n保存先: ${r.optString("folder")}", cWarn)
-                        else show("自宅PCに接続できました。\n保存先: ${r.optString("folder")}\n空き容量: ${formatSize(r.optLong("free"))}", cGood)
+                        else show("PCに接続できました。\n保存先: ${r.optString("folder")}\n空き容量: ${formatSize(r.optLong("free"))}", cGood)
                     }
                 }
             ), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })

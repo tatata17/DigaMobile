@@ -33,6 +33,10 @@ _CANCEL_NAME = "cancel.request"
 _PROGRESS_NAME = "transfer_progress.json"
 _HISTORY_NAME = "history.jsonl"
 
+# 鍵(credentials.env)とSRMを置くフォルダ。None なら data_dir の中の pydtcpip フォルダを使う。
+# PC受信ソフトの取得係が、PCに元からある鍵の場所(pydtcpipの標準の場所)をそのまま使うときに差し替える。
+CREDENTIALS_DIR: Path | None = None
+
 
 def _paths(data_dir: str) -> tuple[Path, Path]:
     root = Path(data_dir)
@@ -412,7 +416,7 @@ async def _stream_save(client: DTCPClient, target, destination: Path, data_dir: 
         if uploader.cancelled:
             raise asyncio.CancelledError("ユーザー操作で中断されました")
         if uploader.error:
-            raise _PcError("自宅PCへ送れなくなったため取得を中止しました: " + uploader.error)
+            raise _PcError("PCへ送れなくなったため取得を中止しました: " + uploader.error)
 
     try:
         written = await client.stream(target, write_cb, on_event=on_event)
@@ -486,7 +490,7 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
             else:
                 uploader = _PcLiveUploader(link, root, destination.name, FileSink(destination).pending_path)
         async def run():
-            store = DeviceStore(root / "pydtcpip")
+            store = DeviceStore(CREDENTIALS_DIR if CREDENTIALS_DIR is not None else root / "pydtcpip")
             credentials = store.load_credentials()
             async with DLNAClient(timeout=30.0) as dlna:
                 server = await dlna.get_server(location)
@@ -522,7 +526,7 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
             if direct and uploader.cancelled:
                 raise _PcCancelled("ユーザー操作で中断されました")
             if direct and not uploader.done:
-                raise _PcError("自宅PCへ送りきれませんでした: " + (uploader.error or "原因不明"))
+                raise _PcError("PCへ送りきれませんでした: " + (uploader.error or "原因不明"))
             pc = {"sent": uploader.done, "deleted": False,
                   "message": "" if uploader.done else ("中断しました" if uploader.cancelled else (uploader.error or "原因不明"))}
         expected = None
@@ -534,7 +538,7 @@ def save(data_dir: str, location: str, recording_id: str, output_path: str, writ
         except Exception:
             pass
         if direct:
-            report = ["検証: 自宅PCへ直接送ったため、TSの簡易検査は行っていません（PC側で内容の一致は確認済み）"]
+            report = ["検証: PCへ直接送ったため、TSの簡易検査は行っていません（PC側で内容の一致は確認済み）"]
         elif fd_mode:
             report = (_verify_ts(_Readable(destination.name, fd=read_fd), expected) if read_fd >= 0
                       else ["検証: 保存先のファイルを読み戻せないため、TSの簡易検査は行っていません"])
@@ -711,7 +715,7 @@ def export_csv(data_dir: str, recordings_dir: str, csv_path: str, listing_json: 
         with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["タイトル", "放送日", "チャンネル", "サイズ (GB)", "サイズ (バイト)", "ファイル名",
-                             "スマホにある", "自宅PCへ送信済み", "PC送信日時", "取得日時", "パス", "録画ID"])
+                             "スマホにある", "PCへ送信済み", "PC送信日時", "取得日時", "パス", "録画ID"])
             for row in lines:
                 size = row.get("size") or 0
                 writer.writerow([_csv_text(row.get("title", "")), _csv_text(row.get("date", "")), _csv_text(row.get("channel", "")),
@@ -876,7 +880,7 @@ def _pc_check(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _pc_network_message(ex: BaseException) -> str:
-    return ("自宅PCに接続できません。スマホとPCの両方でTailscaleが接続中か、"
+    return ("PCに接続できません。スマホとPCの両方でTailscaleが接続中か、"
             f"PC受信ソフトが起動しているか確認してください ({type(ex).__name__}: {ex})")
 
 

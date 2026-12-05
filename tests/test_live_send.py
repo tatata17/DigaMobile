@@ -178,8 +178,8 @@ r = json.loads(api.export_csv(str(DATA), str(PHONE), str(WORK / "out.csv")))
 rows = list(_csv.DictReader(open(WORK / "out.csv", encoding="utf-8-sig")))
 by = {r_["ファイル名"]: r_ for r_ in rows}
 check2("csv: written", r["ok"] and r["count"] == len(rows) == len(names_phone) + len(names_sent), r)
-check2("csv: direct recording row", by["direct.ts"]["スマホにある"] == "いいえ" and by["direct.ts"]["自宅PCへ送信済み"] == "はい" and by["direct.ts"]["タイトル"] == "テスト番組" and by["direct.ts"]["PC送信日時"], by["direct.ts"])
-check2("csv: phone-only row", by["plain.ts"]["スマホにある"] == "はい" and by["plain.ts"]["自宅PCへ送信済み"] == "いいえ", by["plain.ts"])
+check2("csv: direct recording row", by["direct.ts"]["スマホにある"] == "いいえ" and by["direct.ts"]["PCへ送信済み"] == "はい" and by["direct.ts"]["タイトル"] == "テスト番組" and by["direct.ts"]["PC送信日時"], by["direct.ts"])
+check2("csv: phone-only row", by["plain.ts"]["スマホにある"] == "はい" and by["plain.ts"]["PCへ送信済み"] == "いいえ", by["plain.ts"])
 check2("csv: failed recordings not listed", not any("recfail" in n or "short" in n or "unreach" in n for n in by))
 
 # ---- CSV: 数式として扱われる文字で始まる値を無害化

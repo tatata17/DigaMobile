@@ -49,7 +49,10 @@ class DLNAClient:
         async def get_metadata(rid): return Recording(rid, f"番組 {rid}: テスト/回", SIZES[rid])
         return types.SimpleNamespace(browse_all=browse_all, get_metadata=get_metadata)
 class DeviceStore:
-    def __init__(self, *a): pass
+    used = []                                   # 取得のときに、どの場所の鍵を使ったかの記録
+    def __init__(self, *a):
+        self.data_dir = Path(a[0]) if a else WORK / "standard_place" / "pydtcpip"   # 引数なしは「標準の場所」
+        if a: DeviceStore.used.append(self.data_dir)
     def load_credentials(self, path=None):
         if path is not None and "PYDTCPIP_CERTIFICATE=aabb" not in Path(path).read_text(encoding="utf-8"): raise ValueError("bad")
         return object()
@@ -123,6 +126,20 @@ check("cancel stops the current one and the rest", [i["state"] for i in st["item
 check("cancelled recordings leave nothing behind", not [p.name for p in DEST.iterdir() if "遅い" in p.name], [p.name for p in DEST.iterdir()])
 FAKE["rate"] = 0.0; call("POST", "/agent/clear")
 r = call("POST", "/agent/fetch", {"items": items[:1]}); st = wait_idle(); check("works again after a cancel", st["items"][0]["state"] == "done", st)
+
+# ---- このPCに元からある鍵(pydtcpipの標準の場所)をそのまま使う
+standard = WORK / "standard_place" / "pydtcpip"; standard.mkdir(parents=True)
+fresh = rm.Agent(receiver, data_dir=WORK / "pc_data_fresh"); fresh.load()
+check("no key anywhere -> not ready", not fresh.has_credentials() and fresh.info()["credentials_source"] == "")
+(standard / "credentials.env").write_text("PYDTCPIP_CERTIFICATE=aabb\nPYDTCPIP_PRIVATE_KEY=ccdd\n", encoding="utf-8")
+check("key in the standard place is found without loading it again", fresh.has_credentials() and fresh.info()["credentials_source"] == "shared" and fresh.key_source()[1] == standard)
+DeviceStore.used.clear(); fresh.fetch(items[:1], True)
+while fresh.status()["active"]: time.sleep(0.1)
+check("fetch uses the key in the standard place and leaves it where it is", fresh.status()["items"][0]["state"] == "done" and DeviceStore.used[-1] == standard and not (WORK / "pc_data_fresh" / "pydtcpip" / "credentials.env").exists(), (fresh.status(), DeviceStore.used))
+fresh.import_credentials("PYDTCPIP_CERTIFICATE=aabb\nPYDTCPIP_PRIVATE_KEY=ccdd\n"); fresh.clear(); DeviceStore.used.clear(); fresh.fetch(items[:1], True)
+while fresh.status()["active"]: time.sleep(0.1)
+check("a key loaded in this software takes priority", fresh.info()["credentials_source"] == "own" and DeviceStore.used[-1] == WORK / "pc_data_fresh" / "pydtcpip", DeviceStore.used)
+api.CREDENTIALS_DIR = None
 
 os.rename(DEST, WORK / "away")
 r = call("POST", "/agent/fetch", {"items": items[1:2]}); check("PC folder missing -> refused before fetching", not r["ok"] and "外付けHDD" in r["error"]["message"], r)

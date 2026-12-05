@@ -264,13 +264,32 @@ class Agent:
         self.core, self.reason = load_core()
 
     # -- 状態
+    def shared_key_dir(self) -> Path | None:
+        """pydtcpipの標準の鍵置き場(Windowsでは %APPDATA%\\pydtcpip)。m2ts-encoderのDIGAプラグインなどと共通."""
+        try:
+            return Path(self.core.DeviceStore().data_dir)
+        except Exception:
+            return None
+
+    def key_source(self) -> tuple[str, Path | None]:
+        """使う鍵の場所。このソフトで読み込んだ鍵があればそれを、無ければ標準の場所の鍵を使う."""
+        own = self.data_dir / "pydtcpip"
+        if (own / "credentials.env").is_file():
+            return "own", own
+        shared = self.shared_key_dir() if self.core is not None else None
+        if shared is not None and (shared / "credentials.env").is_file():
+            return "shared", shared
+        return "", None
+
     def has_credentials(self) -> bool:
-        return (self.data_dir / "pydtcpip" / "credentials.env").is_file()
+        return self.key_source()[0] != ""
 
     def info(self) -> dict:
         ping = self.receiver.ping()
+        source = self.key_source()[0]
         return {"ok": True, "available": self.core is not None, "reason": "" if self.core is not None else self.reason,
-                "credentials": self.has_credentials(), "folder_ok": ping["folder_ok"], "folder": ping["folder"], "free": ping["free"]}
+                "credentials": source != "", "credentials_source": source,
+                "folder_ok": ping["folder_ok"], "folder": ping["folder"], "free": ping["free"]}
 
     def _need_core(self):
         if self.core is None:
@@ -291,8 +310,11 @@ class Agent:
     # -- 取得
     def fetch(self, items: list, sidecar: bool) -> dict:
         self._need_core()
-        if not self.has_credentials():
+        source, key_dir = self.key_source()
+        if not source:
             raise ReceiverError(200, "no_credentials", "自宅PC側に鍵(credentials.env)がありません。PC受信ソフトの「鍵を読み込む」で読み込んでください")
+        # 標準の場所の鍵を使うときは、取得の処理にその場所を教える(鍵を写したり動かしたりはしない)
+        self.core.CREDENTIALS_DIR = key_dir if source == "shared" else None
         self.receiver.folder()  # 保存先が無ければ、ここで理由つきで断る
         added = 0
         with self.lock:
@@ -686,7 +708,9 @@ def run_gui(config: dict) -> None:
         elif not agent.has_credentials():
             agent_var.set("取得係: 鍵がまだありません。「鍵を読み込む」で credentials.env を選んでください。")
         else:
-            agent_var.set("取得係: 使えます。スマホの「自宅PC経由で検索」から、このPCにレコーダーの録画を取得させられます。")
+            source, key_dir = agent.key_source()
+            where = f"鍵は、このPCに元からあるもの({key_dir})を使います。" if source == "shared" else "鍵は、このソフトで読み込んだものを使います。"
+            agent_var.set("取得係: 使えます。スマホの「自宅PC経由で検索」から、このPCにレコーダーの録画を取得させられます。" + where)
         address_var.set(tailscale_address() or "(Tailscaleのアドレスが見つかりません。Tailscaleを起動してください)")
         if server.address != server.wanted_address():
             start_server()  # Tailscaleがあとからつながった、アドレスが変わった、などに追従する
@@ -732,7 +756,8 @@ def run_console(config: dict) -> None:
     receiver = Receiver(config, log=lambda m: print(f"{time.strftime('%H:%M:%S')}  {m}", flush=True))
     agent = Agent(receiver)
     agent.load()
-    print("取得係: " + ("使えます" if agent.core is not None else "使えません。" + agent.reason), flush=True)
+    print("取得係: " + ("使えます" if agent.core is not None else "使えません。" + agent.reason)
+          + (f" / 鍵: {agent.key_source()[1] or 'なし'}" if agent.core is not None else ""), flush=True)
     server = ReceiverServer(receiver, agent)
     print(f"ポート {config['port']} / 合言葉 {config['token']} / 保存先: {config['folder'] or '(未設定)'}", flush=True)
     try:
