@@ -35,6 +35,8 @@ jobs:
         run: python -I -u tests/test_pc_send.py
       - name: Fetch-while-sending, history, credentials and delete tests
         run: python -I -u tests/test_live_send.py
+      - name: Fetch-through-the-home-PC tests
+        run: python -I -u tests/test_pc_agent.py
 
   build:
     name: Build APK
@@ -122,11 +124,22 @@ jobs:
           fi
           sha256sum "$NAME"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
+      - name: Package the PC software
+        run: |
+          # 受信ソフト本体と、自宅PC経由の取得に使う処理(アプリと同じもの)をまとめる
+          mkdir -p pc_package/Rokuga-Bin-PC
+          cp pc_receiver/diga_pc_receiver.pyw pc_package/Rokuga-Bin-PC/
+          cp app/src/main/python/android_api.py pc_package/Rokuga-Bin-PC/rokuga_core.py
+          cp pc_receiver/README.md pc_package/Rokuga-Bin-PC/README.md
+          printf 'pydtcpip==1.0.3\n' > pc_package/Rokuga-Bin-PC/requirements.txt
+          (cd pc_package && zip -r ../Rokuga-Bin-PC.zip Rokuga-Bin-PC)
+          unzip -l Rokuga-Bin-PC.zip
       - uses: actions/upload-artifact@v4
         with:
           name: rokuga-bin-apk
           path: |
             ${{ steps.apk.outputs.name }}
+            Rokuga-Bin-PC.zip
             pc_receiver/diga_pc_receiver.pyw
 
   release:
@@ -148,9 +161,9 @@ jobs:
           APK: ${{ needs.build.outputs.apk }}
         run: |
           RECEIVER=$(find . -name diga_pc_receiver.pyw | head -1)
-          ls -la "$APK" "$RECEIVER"
+          ls -la "$APK" "$RECEIVER" Rokuga-Bin-PC.zip
           if gh release view "v$VERSION" > /dev/null 2>&1; then
-            gh release upload "v$VERSION" "$APK" "$RECEIVER" --clobber
+            gh release upload "v$VERSION" "$APK" "$RECEIVER" Rokuga-Bin-PC.zip --clobber
           else
-            gh release create "v$VERSION" "$APK" "$RECEIVER" --title "録画便 $VERSION" --generate-notes --target "$GITHUB_SHA"
+            gh release create "v$VERSION" "$APK" "$RECEIVER" Rokuga-Bin-PC.zip --title "録画便 $VERSION" --generate-notes --target "$GITHUB_SHA"
           fi

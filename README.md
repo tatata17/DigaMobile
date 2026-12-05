@@ -14,8 +14,9 @@
 | --- | --- | --- |
 | アプリ本体（`Rokuga-Bin-x.y.z.apk`） | スマホ | [最新のリリース](https://github.com/tatata17/Rokuga-Bin/releases/latest) |
 | PC受信ソフト（`diga_pc_receiver.pyw`） | 自宅のPC | [直接ダウンロード](https://github.com/tatata17/Rokuga-Bin/releases/latest/download/diga_pc_receiver.pyw) / [ソース](pc_receiver/diga_pc_receiver.pyw) |
+| PC用一式（`Rokuga-Bin-PC.zip`） | 自宅のPC | [直接ダウンロード](https://github.com/tatata17/Rokuga-Bin/releases/latest/download/Rokuga-Bin-PC.zip) |
 
-PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です。
+PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です。外出先から自宅のレコーダーの録画を取得したい場合（自宅PC経由の取得）は、PC用一式のほうを使います。
 
 ## 必要なもの
 
@@ -54,6 +55,24 @@ PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です�
 4. 「保存済み」で「自宅PCへ送る」を押します。
 
 送っている間、PCは電源を入れたまま（スリープなし）で、受信ソフトを開いておく必要があります。詳しくは [pc_receiver/README.md](pc_receiver/README.md) を見てください。
+
+## 外出先から自宅のレコーダーを使う（自宅PC経由の取得）
+
+レコーダーは同じ家の中からしか取得できない仕組みなので、外出先のスマホから直接は取得できません。代わりに、自宅のPCに取得してもらいます。スマホは、選んで頼む係です。
+
+準備（自宅PC）:
+
+1. Python 3.13以降を入れ、コマンドプロンプトで `pip install pydtcpip` を実行します。
+2. `Rokuga-Bin-PC.zip` を展開し、中の `diga_pc_receiver.pyw` を起動します（`rokuga_core.py` を同じフォルダに置いたままにします）。
+3. 画面の「鍵を読み込む…」で `credentials.env` を選びます。「取得係: 使えます」と出れば準備完了です。
+
+使い方（スマホ）:
+
+1. 「レコーダー」の「＋」（レコーダーを選ぶ画面）で「自宅PC経由で検索（外出先から）」を押します。
+2. 見つかったレコーダーを開き、いつもどおり録画を選んで保存リストに入れます。
+3. 「保存リスト」で「取得開始」を押すと、自宅PCに取得を頼みます。録画は自宅PCの保存先フォルダに入ります。
+
+頼んだあとは、アプリを閉じても自宅PCが取得を続けます。進み具合は「保存リスト」の「自宅PCでの取得」で見られ、途中で中断もできます。
 
 ## スマホ側の保存先
 
@@ -110,6 +129,7 @@ PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です�
 - 作者の環境（Android 14のスマホ）で、レコーダーからの取得と自宅PCへの接続が動くことを確認しています。
 - 自宅PCへの送信まわり（再開、途中切断、内容の照合、中断など）、選んだフォルダへの保存の内部処理、鍵の読み込み、削除、CSVは、`tests/` の自動テストで確認しています（GitHub Actionsでも毎回実行）。
 - アプリ内アップデートは作者の環境で動作を確認しています。インストール時に Google Play プロテクトの警告が出ますが、「インストールする」を選べば更新できます。
+- 自宅PC経由の取得は、偽のレコーダーを使った自動テストと、本物のpydtcpipを入れた環境での読み込み・検索までを確認しています。本物のレコーダーからの取得は未確認です。
 - 未確認: 選んだフォルダ（SDカード・外付けHDD）への保存を実機で動かした結果、画面を消したままの長時間動作、「直接送る」で回線が遅いときのレコーダー側の挙動、作者の環境以外の機種。
 - 依存ライブラリのうち aiohttp 3.14.0 と cryptography 43.0.1 は、pydtcpip が求める版（3.14.5 / 50.0.2 以上）より古いものです。Android用に配布されている版がこれしかないための暫定で、互換性は実際に動かして確かめている範囲に限られます。
 
@@ -120,7 +140,7 @@ PC受信ソフトは、自宅PCへ送る機能を使うときだけ必要です�
 - `app/` … Androidアプリ。画面はKotlin（`MainActivity.kt`）、通信と保存はPython（`android_api.py`、[Chaquopy](https://chaquo.com/chaquopy/) で同梱）
 - `app/src/main/python/pydtcpip/` … pydtcpip 1.0.3 のソース（[License.txt](License.txt)、[PYDTCPIP_README.md](PYDTCPIP_README.md)、[SOURCE_REFERENCE.md](SOURCE_REFERENCE.md)）
 - `pc_receiver/` … PC受信ソフト（Python標準ライブラリのみ）
-- `tests/` … 自動テスト。`python tests/test_pc_send.py` と `python tests/test_live_send.py` で実行できます（標準ライブラリのみ。レコーダー役は偽物）
+- `tests/` … 自動テスト。`python tests/test_pc_send.py`、`python tests/test_live_send.py`、`python tests/test_pc_agent.py` で実行できます（標準ライブラリのみ。レコーダー役は偽物）
 
 ビルド環境: Android Gradle Plugin 8.13.2 / Chaquopy 17.2.0 / CPython 3.13 / `arm64-v8a` / `minSdk 26` / `targetSdk 35`
 

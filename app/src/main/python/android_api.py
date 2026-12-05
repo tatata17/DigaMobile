@@ -1105,6 +1105,49 @@ def pc_ping(data_dir: str, host: str, port: str, token: str) -> str:
             link.close()
 
 
+def pc_agent(data_dir: str, host: str, port: str, token: str, method: str, path: str,
+             payload_json: str = "", timeout: str = "60") -> str:
+    """自宅PCの取得係(PC受信ソフト)を呼び、その返事をそのまま返す。
+
+    自宅のレコーダーには外から直接つなげないので、同じLANにいるPCに代わりに検索・閲覧・取得してもらう。
+    """
+    import http.client
+    _paths(data_dir)
+    link = None
+    try:
+        link = _PcLink(host, port, token)
+        reply = link.request(method, path, {}, body=payload_json.encode("utf-8"), timeout=float(timeout))
+        if reply.get("_status") == 404:
+            raise _PcError("自宅PCのPC受信ソフトが古く、取得係に対応していません。新しい版に入れ替えてください")
+        if not reply.get("ok") and "error" in reply and not isinstance(reply["error"], dict):
+            reply["error"] = {"type": "自宅PC", "message": str(reply.get("message") or reply["error"]), "traceback": ""}
+        reply.pop("_status", None)
+        return json.dumps(reply, ensure_ascii=False)
+    except (OSError, http.client.HTTPException) as ex:
+        return _result(False, error={"type": "接続エラー", "message": _pc_network_message(ex), "traceback": ""})
+    except _PcError as ex:
+        return _result(False, error={"type": "自宅PC", "message": str(ex), "traceback": ""})
+    except Exception as ex:
+        return _result(False, error=_safe_error(ex))
+    finally:
+        if link is not None:
+            link.close()
+
+
+def history_note(data_dir: str, record_json: str) -> str:
+    """自宅PCが取得した録画を、スマホ側の記録(CSVや「自宅PCへ送った記録」)にも残す."""
+    root, _ = _paths(data_dir)
+    try:
+        record = json.loads(record_json)
+        _history_add(root, event="fetch", name=str(record.get("name") or ""), title=str(record.get("title") or ""),
+                     date=str(record.get("date") or ""), channel=str(record.get("channel") or ""),
+                     duration=str(record.get("duration") or ""), size=int(record.get("size") or 0),
+                     recording_id=str(record.get("id") or ""), pc=True)
+        return _result(True)
+    except Exception as ex:
+        return _result(False, error=_safe_error(ex))
+
+
 def _pc_wait(root: Path, seconds: float) -> None:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:

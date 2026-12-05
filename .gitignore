@@ -10,3 +10,6 @@ credentials.env
 *.keystore
 pc_receiver/diga_pc_receiver.json.bak
 pc_receiver/diga_pc_receiver.json.tmp
+pc_receiver/rokuga_data/
+pc_package/
+Rokuga-Bin-PC.zip

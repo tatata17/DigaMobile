@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib
 import json
 import os
 import secrets
@@ -218,10 +219,167 @@ def _drain(stream, length: int) -> None:
 
 # ---------------------------------------------------------------- HTTPサーバー
 
+# ---------------------------------------------------------------- 取得係(スマホの指示で、このPCがレコーダーから取得する)
+
+SCRIPT_DIR = CONFIG_PATH.parent
+AGENT_DATA_DIR = SCRIPT_DIR / "rokuga_data"
+_NAME_BAD = set('<>:"/\\|?*')
+
+
+def load_core():
+    """取得の処理本体(スマホのアプリと同じもの)を読み込む。戻り値は (モジュール, 使えない理由)."""
+    for folder, module_name in ((SCRIPT_DIR, "rokuga_core"), (SCRIPT_DIR.parent / "app" / "src" / "main" / "python", "android_api")):
+        if not (folder / f"{module_name}.py").is_file():
+            continue
+        if str(folder) not in sys.path:
+            sys.path.insert(0, str(folder))
+        try:
+            return importlib.import_module(module_name), ""
+        except ImportError as ex:
+            return None, f"必要なライブラリが入っていません({ex.name or ex})。コマンドプロンプトで pip install pydtcpip を実行してください"
+        except Exception as ex:
+            return None, f"取得の処理を読み込めませんでした({type(ex).__name__}: {ex})"
+    return None, "rokuga_core.py が見つかりません。配布のzipに入っているファイルを、このソフトと同じフォルダに置いてください"
+
+
+def _file_title(title: str) -> str:
+    cleaned = "".join("_" if (c in _NAME_BAD or ord(c) < 32) else c for c in (title or "")).strip(" .")[:70]
+    return cleaned or "recording"
+
+
+class Agent:
+    """取得係。スマホから頼まれた録画を、順番にレコーダーから取得して保存先フォルダに置く."""
+
+    def __init__(self, receiver: Receiver, data_dir: Path = AGENT_DATA_DIR):
+        self.receiver = receiver
+        self.data_dir = data_dir
+        self.core = None
+        self.reason = "読み込み中です"
+        self.items: list[dict] = []
+        self.lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+        self.cancelling = False
+
+    def load(self) -> None:
+        self.core, self.reason = load_core()
+
+    # -- 状態
+    def has_credentials(self) -> bool:
+        return (self.data_dir / "pydtcpip" / "credentials.env").is_file()
+
+    def info(self) -> dict:
+        ping = self.receiver.ping()
+        return {"ok": True, "available": self.core is not None, "reason": "" if self.core is not None else self.reason,
+                "credentials": self.has_credentials(), "folder_ok": ping["folder_ok"], "folder": ping["folder"], "free": ping["free"]}
+
+    def _need_core(self):
+        if self.core is None:
+            raise ReceiverError(200, "agent_unavailable", "自宅PCの取得係が使えません: " + self.reason)
+        return self.core
+
+    def import_credentials(self, text: str) -> dict:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        return json.loads(self._need_core().import_credentials(str(self.data_dir), text))
+
+    # -- レコーダーを見る
+    def discover(self) -> dict:
+        return json.loads(self._need_core().discover(str(self.data_dir)))
+
+    def browse(self, location: str, object_id: str) -> dict:
+        return json.loads(self._need_core().browse(str(self.data_dir), location, object_id))
+
+    # -- 取得
+    def fetch(self, items: list, sidecar: bool) -> dict:
+        self._need_core()
+        if not self.has_credentials():
+            raise ReceiverError(200, "no_credentials", "自宅PC側に鍵(credentials.env)がありません。PC受信ソフトの「鍵を読み込む」で読み込んでください")
+        self.receiver.folder()  # 保存先が無ければ、ここで理由つきで断る
+        added = 0
+        with self.lock:
+            for raw in items if isinstance(items, list) else []:
+                location, object_id = str(raw.get("location") or ""), str(raw.get("id") or "")
+                if not location or not object_id:
+                    continue
+                if any(i["location"] == location and i["id"] == object_id and i["state"] in ("wait", "run") for i in self.items):
+                    continue  # 同じ録画を二重に頼まれても1回だけ取得する
+                self.items.append({"location": location, "id": object_id, "title": str(raw.get("title") or "録画"),
+                                   "date": str(raw.get("date") or ""), "size": int(raw.get("size") or 0),
+                                   "channel": str(raw.get("channel") or ""), "duration": str(raw.get("duration") or ""),
+                                   "sidecar": bool(sidecar), "state": "wait", "message": "", "name": ""})
+                added += 1
+            if added and (self.thread is None or not self.thread.is_alive()):
+                self.cancelling = False
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+        return {"ok": True, "added": added}
+
+    def status(self) -> dict:
+        with self.lock:
+            items = [{k: v for k, v in item.items() if k != "sidecar"} for item in self.items]
+            active = self.thread is not None and self.thread.is_alive()
+        progress = {}
+        if active:
+            try:
+                progress = json.loads((self.data_dir / "transfer_progress.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                progress = {}
+        return {"ok": True, "active": active, "items": items, "progress": progress}
+
+    def cancel(self) -> dict:
+        with self.lock:
+            active = self.thread is not None and self.thread.is_alive()
+            if active:
+                self.cancelling = True
+                self.data_dir.mkdir(parents=True, exist_ok=True)
+                (self.data_dir / "cancel.request").write_text("cancel", encoding="utf-8")
+        return {"ok": True, "active": active}
+
+    def clear(self) -> dict:
+        with self.lock:
+            self.items = [i for i in self.items if i["state"] in ("wait", "run")]
+        return {"ok": True}
+
+    def _run(self) -> None:
+        while True:
+            with self.lock:
+                if self.cancelling:
+                    for item in self.items:
+                        if item["state"] == "wait":
+                            item["state"], item["message"] = "fail", "中断しました"
+                    self.cancelling = False
+                    return
+                item = next((i for i in self.items if i["state"] == "wait"), None)
+                if item is None:
+                    return
+                item["state"] = "run"
+            state, message, name = "fail", "", ""
+            try:
+                folder = self.receiver.folder()
+                name = f"{_file_title(item['title'])}_{int(time.time() * 1000)}.ts"
+                self.receiver.log(f"取得開始: {item['title']}")
+                result = json.loads(self.core.save(str(self.data_dir), item["location"], item["id"], str(folder / name), item["sidecar"]))
+                if result.get("ok"):
+                    state, message = "done", "自宅PCに保存しました"
+                    item["size"] = int(result.get("written") or item["size"])
+                    self.receiver.log(f"取得完了: {name}")
+                else:
+                    message = str((result.get("error") or {}).get("message") or "原因不明のエラー")
+                    self.receiver.log(f"取得失敗: {item['title']} ({message})")
+            except ReceiverError as ex:
+                message = ex.message
+            except Exception as ex:
+                message = f"{type(ex).__name__}: {ex}"
+                self.receiver.log(f"取得失敗: {item['title']} ({message})")
+            with self.lock:
+                if self.cancelling and state == "fail":
+                    message = "中断しました"
+                item["state"], item["message"], item["name"] = state, message, name if state == "done" else ""
+
+
 _BAD_TOKEN_LOCK = threading.Lock()
 
 
-def make_handler(receiver: Receiver):
+def make_handler(receiver: Receiver, agent: "Agent | None" = None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "DigaPcReceiver/1"
@@ -269,6 +427,28 @@ def make_handler(receiver: Receiver):
                 elif route == ("POST", "/finish"):
                     _drain(self.rfile, length)
                     result = receiver.finish(query.get("name", ""), int(query.get("size", "-1")), query.get("sha256", ""))
+                elif url.path.startswith("/agent/") and agent is not None:
+                    if length > 1024 * 1024:
+                        self.close_connection = True
+                        raise ReceiverError(413, "too_large", "要求が大きすぎます")
+                    body = self.rfile.read(length) if length else b""
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                    if route == ("GET", "/agent/info"):
+                        result = agent.info()
+                    elif route == ("POST", "/agent/discover"):
+                        result = agent.discover()
+                    elif route == ("POST", "/agent/browse"):
+                        result = agent.browse(str(payload.get("location") or ""), str(payload.get("id") or "0"))
+                    elif route == ("POST", "/agent/fetch"):
+                        result = agent.fetch(payload.get("items") or [], bool(payload.get("sidecar", True)))
+                    elif route == ("GET", "/agent/status"):
+                        result = agent.status()
+                    elif route == ("POST", "/agent/cancel"):
+                        result = agent.cancel()
+                    elif route == ("POST", "/agent/clear"):
+                        result = agent.clear()
+                    else:
+                        raise ReceiverError(404, "not_found", "不明な要求です")
                 else:
                     _drain(self.rfile, length)
                     raise ReceiverError(404, "not_found", "不明な要求です")
@@ -325,8 +505,9 @@ class _LimitedServer(ThreadingHTTPServer):
 
 
 class ReceiverServer:
-    def __init__(self, receiver: Receiver):
+    def __init__(self, receiver: Receiver, agent: "Agent | None" = None):
         self.receiver = receiver
+        self.agent = agent
         self.httpd: ThreadingHTTPServer | None = None
         self.address = ""   # いま待ち受けているアドレス("" は停止中)
 
@@ -341,7 +522,7 @@ class ReceiverServer:
         address = self.wanted_address()
         if not address:
             return False
-        self.httpd = _LimitedServer((address, int(self.receiver.config["port"])), make_handler(self.receiver))
+        self.httpd = _LimitedServer((address, int(self.receiver.config["port"])), make_handler(self.receiver, self.agent))
         self.address = address
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         return True
@@ -398,11 +579,13 @@ def run_gui(config: dict) -> None:
 
     messages: "queue.Queue[str]" = queue.Queue()
     receiver = Receiver(config, log=lambda m: messages.put(f"{time.strftime('%H:%M:%S')}  {m}"))
-    server = ReceiverServer(receiver)
+    agent = Agent(receiver)
+    threading.Thread(target=agent.load, daemon=True).start()   # 読み込みに少し時間がかかるので裏で行う
+    server = ReceiverServer(receiver, agent)
 
     root = tk.Tk()
     root.title(APP_TITLE)
-    root.geometry("640x500")
+    root.geometry("660x600")
     frame = ttk.Frame(root, padding=12)
     frame.pack(fill="both", expand=True)
     frame.columnconfigure(1, weight=1)
@@ -414,6 +597,7 @@ def run_gui(config: dict) -> None:
     token_var = tk.StringVar(value=config["token"])
     server_var = tk.StringVar()
     listen_all_var = tk.BooleanVar(value=config["listen"] == "all")
+    agent_var = tk.StringVar(value="取得係: 読み込み中…")
 
     ttk.Label(frame, text="スマホのアプリの「PC設定」に、下の3つを入力してください。").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
     ttk.Label(frame, text="PCのアドレス").grid(row=1, column=0, sticky="w")
@@ -429,9 +613,11 @@ def run_gui(config: dict) -> None:
     ttk.Checkbutton(frame, text="同じLAN内からの接続も受け付ける(通常はオフ。Tailscale経由だけで受け付けます)",
                     variable=listen_all_var, command=lambda: toggle_listen()).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
     ttk.Label(frame, textvariable=server_var, wraplength=580).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    ttk.Separator(frame).grid(row=9, column=0, columnspan=3, sticky="ew", pady=8)
+    ttk.Label(frame, textvariable=agent_var, wraplength=480, justify="left").grid(row=10, column=0, columnspan=2, sticky="w")
     log_box = tk.Text(frame, height=10, state="disabled")
-    log_box.grid(row=9, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
-    frame.rowconfigure(9, weight=1)
+    log_box.grid(row=11, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+    frame.rowconfigure(11, weight=1)
 
     def start_server() -> None:
         try:
@@ -475,7 +661,32 @@ def run_gui(config: dict) -> None:
             token_var.set(config["token"])
             save_config(config)
 
+    def load_key() -> None:
+        if agent.core is None:
+            messagebox.showerror(APP_TITLE, "取得係が使えないため、鍵を読み込めません。\n" + agent.reason)
+            return
+        chosen = filedialog.askopenfilename(title="credentials.env を選ぶ")
+        if not chosen:
+            return
+        try:
+            text = Path(chosen).read_text(encoding="utf-8")
+            result = agent.import_credentials(text)
+        except (OSError, UnicodeDecodeError, ReceiverError) as ex:
+            messagebox.showerror(APP_TITLE, f"鍵のファイルを読めませんでした({type(ex).__name__})。")
+            return
+        if result.get("ok"):
+            messagebox.showinfo(APP_TITLE, "鍵を読み込みました。")
+        else:
+            messagebox.showerror(APP_TITLE, (result.get("error") or {}).get("message") or "鍵を読み込めませんでした。")
+        refresh()
+
     def refresh() -> None:
+        if agent.core is None:
+            agent_var.set("取得係(外出先からこのPCに取得させる機能): 使えません。" + agent.reason)
+        elif not agent.has_credentials():
+            agent_var.set("取得係: 鍵がまだありません。「鍵を読み込む」で credentials.env を選んでください。")
+        else:
+            agent_var.set("取得係: 使えます。スマホの「自宅PC経由で検索」から、このPCにレコーダーの録画を取得させられます。")
         address_var.set(tailscale_address() or "(Tailscaleのアドレスが見つかりません。Tailscaleを起動してください)")
         if server.address != server.wanted_address():
             start_server()  # Tailscaleがあとからつながった、アドレスが変わった、などに追従する
@@ -506,6 +717,7 @@ def run_gui(config: dict) -> None:
     ttk.Button(frame, text="作り直す", command=renew_token).grid(row=3, column=2, sticky="e")
     ttk.Button(frame, text="参照…", command=choose_folder).grid(row=5, column=2, sticky="e")
     ttk.Button(frame, text="適用", command=apply_settings).grid(row=6, column=2, sticky="e")
+    ttk.Button(frame, text="鍵を読み込む…", command=load_key).grid(row=10, column=2, sticky="e")
 
     start_server()
     refresh()
@@ -518,7 +730,10 @@ def run_gui(config: dict) -> None:
 
 def run_console(config: dict) -> None:
     receiver = Receiver(config, log=lambda m: print(f"{time.strftime('%H:%M:%S')}  {m}", flush=True))
-    server = ReceiverServer(receiver)
+    agent = Agent(receiver)
+    agent.load()
+    print("取得係: " + ("使えます" if agent.core is not None else "使えません。" + agent.reason), flush=True)
+    server = ReceiverServer(receiver, agent)
     print(f"ポート {config['port']} / 合言葉 {config['token']} / 保存先: {config['folder'] or '(未設定)'}", flush=True)
     try:
         while True:

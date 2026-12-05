@@ -207,6 +207,7 @@ class MainActivity : Activity() {
     private var servers = JSONArray()
     /** レコーダーの中を見て回るためのタブ1枚ぶん。フォルダを長押しすると増える。 */
     private class BrowseTab(val server: JSONObject) {
+        val viaPc = server.optBoolean("via_pc")     // 自宅PCに代わりに見てもらうレコーダー(外出先から使う)
         var folder = "0"
         var folderTitle = ""
         val parents = ArrayList<Pair<String, String>>()   // 上の階層の (ID, 名前)
@@ -234,6 +235,10 @@ class MainActivity : Activity() {
     private var updateMessage = ""
     private val updateApi = "https://api.github.com/repos/tatata17/Rokuga-Bin/releases/latest"
     private val installAction = "jp.tatata.digamobile.INSTALL_STATUS"
+    private var pcJob: JSONObject? = null               // 自宅PCが進めている取得の様子(最後に聞いた時点)
+    private var pcJobText = ""
+    private var pcPolling = false
+    private val pcNoted = HashSet<String>()
     private val safDocs = HashMap<String, String>()     // 保存先フォルダの「ファイル名 → 場所」(最後に一覧を読んだ時点)
     private var lastListing = ""
     private var treeProblem = ""
@@ -285,6 +290,7 @@ class MainActivity : Activity() {
         } else {
             showTab("rec")
             tabOrder.filter { it != tab }.forEach { renderPage(it) }
+            startPcPolling()
             runPython("self_test", dataDir.absolutePath) { raw ->
                 val r = JSONObject(raw)
                 if (!r.optBoolean("ok")) showError(r)
@@ -510,6 +516,25 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun pcConfigured(): Boolean = !prefs().getString("host", "").isNullOrBlank() && !prefs().getString("token", "").isNullOrBlank()
+
+    /** 自宅PCの取得係を呼ぶ。検索は時間がかかるので、一覧取得などを待たせない別の列で行う。 */
+    private fun pcCall(method: String, path: String, payload: JSONObject?, done: (JSONObject) -> Unit) {
+        val host = prefs().getString("host", "") ?: ""
+        val port = prefs().getString("port", "8765") ?: "8765"
+        val token = prefs().getString("token", "") ?: ""
+        TransferState.io.execute {
+            val reply = try {
+                JSONObject(python.getModule("android_api").callAttr("pc_agent", dataDir.absolutePath, host, port, token, method, path, payload?.toString() ?: "").toString())
+            } catch (t: Throwable) {
+                JSONObject().put("ok", false).put("error", JSONObject().put("type", "エラー").put("message", t.message ?: t.javaClass.simpleName).put("traceback", ""))
+            }
+            main.post { if (TransferState.current === this) done(reply) }
+        }
+    }
+
+    private fun errorText(r: JSONObject): String = r.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() } ?: "原因不明のエラー"
+
     private fun showError(r: JSONObject) {
         val e = r.optJSONObject("error")
         setStatus("${e?.optString("type") ?: "エラー"}: ${e?.optString("message") ?: r}")
@@ -540,6 +565,7 @@ class MainActivity : Activity() {
         val t = currentBrowse()
         if (t == null) { renderRecorderPicker(); return }
         heading(t.title())
+        if (t.viaPc) note("自宅PC経由で見ています。ここで選んだ録画は、自宅PCが取得して自宅PCに保存します。")
         if (t.parents.isNotEmpty()) note(t.server.optString("name") + " › " + t.parents.drop(1).joinToString(" › ") { it.second }.let { if (it.isBlank()) t.folderTitle else "$it › ${t.folderTitle}" })
         val up = secondaryButton("↑ 上のフォルダ") { goUp() }
         setEnabledLook(up, t.folder != "0")
@@ -569,7 +595,7 @@ class MainActivity : Activity() {
             val key = t.server.optString("location") + "|" + item.optString("id")
             val box = CheckBox(this).apply { isChecked = selected.containsKey(key); buttonTintList = ColorStateList.valueOf(cPrimary) }
             box.setOnCheckedChangeListener { _, checked ->
-                if (checked) selected[key] = JSONObject(item.toString()).put("location", t.server.optString("location")).put("server", t.server.optString("name"))
+                if (checked) selected[key] = JSONObject(item.toString()).put("location", t.server.optString("location")).put("server", t.server.optString("name")).put("via_pc", t.viaPc)
                 else selected.remove(key)
                 updateSelectAction()
             }
@@ -626,10 +652,14 @@ class MainActivity : Activity() {
         heading("レコーダーを選ぶ")
         note("スマホをレコーダーと同じWi-Fiにつないでから検索します。")
         addBlock(primaryButton("レコーダーを検索") { discover() })
+        note("外出先から自宅のレコーダーを使うときは、自宅PCに代わりに取得してもらえます（PC受信ソフトの取得係）。")
+        val viaPcButton = secondaryButton("自宅PC経由で検索（外出先から）") { discoverViaPc() }
+        setEnabledLook(viaPcButton, pcConfigured())
+        addBlock(viaPcButton, 6)
         for (i in 0 until servers.length()) {
             val s = servers.getJSONObject(i)
             addBlock(card().apply {
-                addView(label(s.optString("name"), 15f, cText, true))
+                addView(label(s.optString("name") + (if (s.optBoolean("via_pc")) "（自宅PC経由）" else ""), 15f, cText, true))
                 addView(label("${s.optString("manufacturer")} ${s.optString("model")} / ${s.optString("profile")}", 12f, cSub))
                 background = RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(cCard, 10, cLine), null)
                 setOnClickListener {
@@ -682,27 +712,57 @@ class MainActivity : Activity() {
         runPython("discover", dataDir.absolutePath) { raw ->
             val r = JSONObject(raw)
             if (!r.optBoolean("ok")) { showError(r); return@runPython }
-            servers = r.optJSONArray("servers") ?: JSONArray()
-            setStatus(if (servers.length() == 0) "レコーダーが見つかりません。同じWi-Fiにつながっているか確認してください。" else "${servers.length()} 台見つかりました。使うレコーダーを押してください。")
+            // 自宅PC経由で見つけた分は残し、このWi-Fiで見つけた分だけ入れ替える
+            val merged = JSONArray()
+            val found = r.optJSONArray("servers") ?: JSONArray()
+            for (i in 0 until found.length()) merged.put(found.getJSONObject(i))
+            for (i in 0 until servers.length()) if (servers.getJSONObject(i).optBoolean("via_pc")) merged.put(servers.getJSONObject(i))
+            servers = merged
+            setStatus(if (found.length() == 0) "レコーダーが見つかりません。同じWi-Fiにつながっているか確認してください。" else "${servers.length()} 台見つかりました。使うレコーダーを押してください。")
             if (tab == "rec") showTab("rec")
+        }
+    }
+
+    private fun discoverViaPc() {
+        if (!pcConfigured()) { setStatus("先に「設定」で自宅PCのアドレスと合言葉を入力してください"); return }
+        setStatus("自宅PCに問い合わせています…")
+        pcCall("GET", "/agent/info", null) { info ->
+            if (!info.optBoolean("ok")) { setStatus(errorText(info)); return@pcCall }
+            if (!info.optBoolean("available")) { setStatus("自宅PCの取得係が使えません: ${info.optString("reason")}"); return@pcCall }
+            if (!info.optBoolean("credentials")) { setStatus("自宅PC側に鍵がありません。PC受信ソフトの「鍵を読み込む」で credentials.env を読み込んでください。"); return@pcCall }
+            setStatus("自宅PCがレコーダーを探しています…")
+            pcCall("POST", "/agent/discover", JSONObject()) { r ->
+                if (!r.optBoolean("ok")) { setStatus(errorText(r)); return@pcCall }
+                val merged = JSONArray()
+                for (i in 0 until servers.length()) if (!servers.getJSONObject(i).optBoolean("via_pc")) merged.put(servers.getJSONObject(i))
+                val found = r.optJSONArray("servers") ?: JSONArray()
+                for (i in 0 until found.length()) merged.put(found.getJSONObject(i).put("via_pc", true))
+                servers = merged
+                setStatus(if (found.length() == 0) "自宅PCからはレコーダーが見つかりませんでした。レコーダーの電源とネットワークを確認してください。"
+                          else "自宅PC経由で ${found.length()} 台見つかりました。使うレコーダーを押してください。")
+                if (tab == "rec") showTab("rec")
+            }
         }
     }
 
     private fun browse(t: BrowseTab) {
         t.loading = true
-        setStatus("フォルダを読み込んでいます…")
+        setStatus(if (t.viaPc) "自宅PC経由でフォルダを読み込んでいます…" else "フォルダを読み込んでいます…")
         if (tab == "rec") showTab("rec")
-        runPython("browse", dataDir.absolutePath, t.server.optString("location"), t.folder) { raw ->
+        val handle: (JSONObject) -> Unit = handle@{ r ->
             t.loading = false
-            val r = JSONObject(raw)
             if (!r.optBoolean("ok")) {
                 t.entries = JSONArray()
                 if (tab == "rec") showTab("rec")
-                showError(r); return@runPython
+                showError(r); return@handle
             }
             t.entries = r.optJSONArray("entries") ?: JSONArray()
             if (currentBrowse() === t) setStatus("${t.title()}: ${t.entries.length()} 件")
             if (tab == "rec" && currentBrowse() === t) showTab("rec")
+        }
+        if (t.viaPc) { pcCall("POST", "/agent/browse", JSONObject().put("location", t.server.optString("location")).put("id", t.folder), handle); return }
+        runPython("browse", dataDir.absolutePath, t.server.optString("location"), t.folder) { raw ->
+            handle(JSONObject(raw))
         }
     }
 
@@ -780,6 +840,7 @@ class MainActivity : Activity() {
         note("取得方法: ${saveModeTitles[saveMode]}" + (if (saveMode == 1 && deleteAfterSend) "（確認後スマホから削除）" else "") + " ／「設定」で変更できます")
         val tree = treeUri()
         if (saveMode != 2) note(if (tree != null) "保存先: ${Saf.label(tree)}" else "保存先: アプリ内（アプリをアンインストールすると録画も消えます。「設定」で保存先フォルダを選べます）")
+        renderPcJob()
         if (queue.isEmpty()) note("まだ何も入っていません。「レコーダー」で録画を選んで追加してください。")
         queue.forEachIndexed { i, item ->
             val state = item.optString("state", "wait")
@@ -788,7 +849,7 @@ class MainActivity : Activity() {
                 "done" -> "終わりました" to cGood
                 "note" -> "要確認" to cWarn
                 "fail" -> "失敗" to cBad
-                else -> "待機中" to cSub
+                else -> (if (item.optBoolean("via_pc")) "自宅PCに頼む" else "待機中") to cSub
             }
             addBlock(card().apply {
                 val top = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -818,7 +879,9 @@ class MainActivity : Activity() {
 
     private fun startQueueSave(spaceChecked: Boolean = false) {
         if (TransferState.active.get()) return
-        val items = TransferState.queue.filter { it.optString("state", "wait") in listOf("wait", "fail") }
+        val forPc = TransferState.queue.filter { it.optBoolean("via_pc") && it.optString("state", "wait") in listOf("wait", "fail") }
+        if (forPc.isNotEmpty()) { submitToPc(forPc); return }
+        val items = TransferState.queue.filter { !it.optBoolean("via_pc") && it.optString("state", "wait") in listOf("wait", "fail") }
         if (items.isEmpty()) { setStatus("取得するものがありません"); return }
         if (!hasCredentials()) { setStatus("先に「設定」で鍵（credentials.env）を読み込んでください"); return }
         val mode = saveMode
@@ -934,6 +997,101 @@ class MainActivity : Activity() {
             val summary = (if (stopped) "中断しました。" else "取得が終わりました。") + "完了 ${success} 件 / 失敗 ${failed} 件" + (if (notes > 0) " / 要確認 ${notes} 件" else "")
             main.post { TransferState.end(app, if (stopped) "取得を中断しました" else "取得が終わりました", summary, null) }
         }
+    }
+
+    // ---------------------------------------------------------------- 自宅PC経由の取得
+
+    /** 自宅PC経由で選んだ録画を、自宅PCに頼む。頼んだ後はスマホを閉じても自宅PCが続ける。 */
+    private fun submitToPc(items: List<JSONObject>) {
+        val list = JSONArray()
+        items.forEach { list.put(JSONObject().put("location", it.optString("location")).put("id", it.optString("id")).put("title", it.optString("title"))
+            .put("date", it.optString("date")).put("size", it.optLong("size")).put("channel", it.optString("channel")).put("duration", it.optString("duration"))) }
+        setStatus("自宅PCに取得を頼んでいます…")
+        pcCall("POST", "/agent/fetch", JSONObject().put("items", list).put("sidecar", writeSidecar)) { r ->
+            if (!r.optBoolean("ok")) {
+                items.forEach { it.put("state", "fail").put("message", errorText(r)) }
+                setStatus("自宅PCに頼めませんでした: ${errorText(r)}")
+                if (tab == "queue") showTab("queue")
+                return@pcCall
+            }
+            TransferState.queue.removeAll(items.toSet())
+            setStatus("自宅PCに ${items.size} 件の取得を頼みました。このあとはアプリを閉じても、自宅PCが取得を続けます。")
+            updateTabs(); startPcPolling()
+            // このWi-Fiのレコーダーから取得する分が残っていれば、続けて始める
+            val rest = TransferState.queue.any { !it.optBoolean("via_pc") && it.optString("state", "wait") in listOf("wait", "fail") }
+            if (rest) startQueueSave() else if (tab == "queue") showTab("queue")
+        }
+    }
+
+    /** 自宅PCでの取得の様子を、数秒おきに聞きに行く。 */
+    private fun startPcPolling() {
+        if (pcPolling || !pcConfigured()) return
+        pcPolling = true
+        pollPcOnce()
+    }
+
+    private fun pollPcOnce() {
+        pcCall("GET", "/agent/status", null) { r ->
+            if (!r.optBoolean("ok")) {
+                // 外出先では電波が切れることもあるので、聞けなかったときは表示を残して、少し間をあけて聞き直す
+                if (pcJob != null) pcJobText = "自宅PCに問い合わせできません（${errorText(r)}）"
+                val keep = pcJob?.optBoolean("active") == true
+                pcPolling = keep
+                if (keep) main.postDelayed({ if (TransferState.current === this) pollPcOnce() }, 15000)
+                if (tab == "queue") renderPage("queue")
+                return@pcCall
+            }
+            val before = pcJob?.toString()
+            pcJob = r; pcJobText = ""
+            val jobItems = r.optJSONArray("items") ?: JSONArray()
+            for (i in 0 until jobItems.length()) {
+                val item = jobItems.getJSONObject(i)
+                val name = item.optString("name")
+                // 終わった録画は、スマホ側の記録(CSVや「自宅PCへ送った記録」)にも残す
+                if (item.optString("state") == "done" && name.isNotEmpty() && pcNoted.add(name)) runPython("history_note", dataDir.absolutePath, item.toString()) { savedLoaded = false }
+            }
+            if (before != r.toString() && tab == "queue") renderPage("queue")
+            if (r.optBoolean("active")) main.postDelayed({ if (TransferState.current === this) pollPcOnce() }, 4000)
+            else pcPolling = false
+        }
+    }
+
+    private fun renderPcJob() {
+        val job = pcJob ?: return
+        val jobItems = job.optJSONArray("items") ?: JSONArray()
+        if (jobItems.length() == 0 && pcJobText.isBlank()) return
+        val active = job.optBoolean("active")
+        heading("自宅PCでの取得")
+        if (pcJobText.isNotBlank()) addBlock(label(pcJobText, 13f, cBad), 6)
+        val progress = job.optJSONObject("progress")
+        for (i in 0 until jobItems.length()) {
+            val item = jobItems.getJSONObject(i)
+            val (chipText, chipColor) = when (item.optString("state")) {
+                "run" -> "取得中" to cPrimary
+                "done" -> "終わりました" to cGood
+                "fail" -> "失敗" to cBad
+                else -> "待機中" to cSub
+            }
+            addBlock(card().apply {
+                val top = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                top.addView(label(item.optString("title"), 15f, cText, true), LinearLayout.LayoutParams(0, -2, 1f))
+                top.addView(chip(chipText, chipColor), LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+                addView(top)
+                if (item.optString("state") == "run" && progress != null) {
+                    val written = progress.optLong("written"); val total = progress.optLong("total")
+                    addView(label("${formatSize(written)}" + (if (total > 0) " / ${formatSize(total)}（${(written * 100 / total).coerceIn(0, 100)}%）" else ""), 12f, cPrimary))
+                }
+                val message = item.optString("message")
+                if (message.isNotBlank()) addView(label(message, 12f, if (item.optString("state") == "done") cGood else cBad).apply { setTextIsSelectable(true) })
+            }, 8)
+        }
+        val refresh = secondaryButton("様子を更新") { pcPolling = false; startPcPolling() }
+        if (active) addBlock(buttonRow(refresh, secondaryButton("自宅PCの取得を中断") {
+            pcCall("POST", "/agent/cancel", JSONObject()) { r -> setStatus(if (r.optBoolean("ok")) "自宅PCに中断を頼みました。" else errorText(r)); pcPolling = false; startPcPolling() }
+        }), 10)
+        else addBlock(buttonRow(refresh, secondaryButton("終わったものを消す") {
+            pcCall("POST", "/agent/clear", JSONObject()) { pcPolling = false; pcJob = null; startPcPolling(); if (tab == "queue") showTab("queue") }
+        }), 10)
     }
 
     private fun cancelTransfer() {
